@@ -6,7 +6,16 @@ import math
 import string
 from typing import Any, Mapping, Optional
 
-from dcc_mcp_nuke.observation import ObservationError, get_knob_exact, resolve_exact_knob, scene_digest
+from dcc_mcp_nuke.observation import (
+    ObservationError,
+    get_knob_exact,
+    probe_input_exact,
+    probe_node_exact,
+    resolve_create_parent,
+    resolve_exact_connection,
+    resolve_exact_knob,
+    scene_digest,
+)
 
 _DIGEST_KEYS = {"version", "algorithm", "value", "state", "omissions"}
 MAX_EXCEPTION_MESSAGE_CHARS = 1_024
@@ -104,6 +113,16 @@ def _exception_details(exc: Exception) -> dict[str, str]:
 
 def _observation_details(exc: ObservationError) -> dict[str, Any]:
     return {**exc.details, "observation_code": exc.code, **_exception_details(exc)}
+
+
+def _same_node_handle(left: Any, right: Any) -> bool:
+    if left is right:
+        return True
+    try:
+        equal = left == right
+    except Exception:
+        return False
+    return type(equal) is bool and equal
 
 
 def set_knob(
@@ -220,3 +239,290 @@ def set_knob(
         retry_safe=False,
         error=error,
     )
+
+
+def create_node(
+    nuke: Any,
+    *,
+    node_class: str,
+    node_name: str,
+    parent_path: str,
+    expected_scene_digest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Create one arbitrary Nuke node under an exact parent and verify its identity."""
+    if not _valid_expected_digest(expected_scene_digest):
+        return _reject("invalid_expected_scene_digest")
+    if type(node_class) is not str or not node_class:
+        return _reject("invalid_node_class")
+    if type(node_name) is not str or not node_name or "." in node_name:
+        return _reject("invalid_node_name")
+    if type(parent_path) is not str or not parent_path:
+        return _reject("invalid_parent_path")
+
+    try:
+        before = scene_digest(nuke)
+    except ObservationError as exc:
+        return _reject("scene_digest_unavailable", **_observation_details(exc))
+    except Exception as exc:
+        return _reject("scene_digest_unavailable", **_exception_details(exc))
+    if before["state"] != "available" or before["omissions"]:
+        return _reject("current_scene_digest_partial", before=before, omissions=before["omissions"])
+    if before != expected_scene_digest:
+        return _reject("stale_scene_digest", before=before)
+
+    desired_path = node_name if parent_path == "Root" else "{}.{}".format(parent_path, node_name)
+    try:
+        parent = resolve_create_parent(nuke, parent_path, desired_path)
+    except ObservationError as exc:
+        return _reject(exc.code, before=before, **_observation_details(exc))
+    except Exception as exc:
+        return _reject("parent_resolution_failed", before=before, **_exception_details(exc))
+
+    mutation_error = None
+    created = None
+    callback_started = False
+
+    def _create_in_parent() -> Any:
+        nonlocal callback_started, created
+        callback_started = True
+        created = nuke.createNode(node_class, inpanel=False)
+        created.setName(node_name)
+        return created
+
+    try:
+        parent.run(_create_in_parent)
+    except Exception as exc:
+        mutation_error = _error("mutation", "create_node_failed", **_exception_details(exc))
+
+    readback = None
+    current_created = None
+    verification_errors = []
+    try:
+        readback, current_created = probe_node_exact(nuke, desired_path)
+    except ObservationError as exc:
+        verification_errors.append({"probe": "readback", **_observation_details(exc)})
+    except Exception as exc:
+        verification_errors.append({"probe": "readback", **_exception_details(exc)})
+
+    after = None
+    try:
+        after = scene_digest(nuke)
+    except ObservationError as exc:
+        verification_errors.append({"probe": "scene_digest", **_observation_details(exc)})
+    except Exception as exc:
+        verification_errors.append({"probe": "scene_digest", **_exception_details(exc)})
+
+    effect = "ambiguous"
+    if readback is not None:
+        logical_match = (
+            readback["full_name"] == desired_path and readback["name"] == node_name and readback["class"] == node_class
+        )
+        effect = "verified" if logical_match else "mismatch"
+        if created is None or not _same_node_handle(created, current_created):
+            verification_errors.append(
+                {
+                    "probe": "readback",
+                    "code": "handle_identity_drift",
+                    "message": "created node handle does not match the current exact node",
+                }
+            )
+            if logical_match:
+                effect = "ambiguous"
+        if logical_match and any(item["probe"] == "scene_digest" for item in verification_errors):
+            effect = "ambiguous"
+
+    error = _combine_mutation_and_verification_errors(mutation_error, verification_errors)
+    return _result(
+        execution_status="failed" if error is not None else "completed",
+        effect_verification=effect,
+        before_scene_digest=before,
+        after_scene_digest=after,
+        readback=readback,
+        mutation_may_have_completed=callback_started,
+        retry_safe=not callback_started,
+        error=error,
+    )
+
+
+def connect_input(
+    nuke: Any,
+    *,
+    destination_path: str,
+    input_index: int,
+    source_path: Optional[str],
+    expected_scene_digest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Connect or disconnect one host-capable input slot and verify the actual source."""
+    if not _valid_expected_digest(expected_scene_digest):
+        return _reject("invalid_expected_scene_digest")
+    if type(destination_path) is not str or not destination_path:
+        return _reject("invalid_destination_path")
+    if type(input_index) is not int or input_index < 0:
+        return _reject("invalid_input_index")
+    if source_path is not None and (type(source_path) is not str or not source_path):
+        return _reject("invalid_source_path")
+
+    try:
+        before = scene_digest(nuke)
+    except ObservationError as exc:
+        return _reject("scene_digest_unavailable", **_observation_details(exc))
+    except Exception as exc:
+        return _reject("scene_digest_unavailable", **_exception_details(exc))
+    if before["state"] != "available" or before["omissions"]:
+        return _reject("current_scene_digest_partial", before=before, omissions=before["omissions"])
+    if before != expected_scene_digest:
+        return _reject("stale_scene_digest", before=before)
+
+    try:
+        destination, source = resolve_exact_connection(nuke, destination_path, source_path)
+    except ObservationError as exc:
+        return _reject(exc.code, before=before, **_observation_details(exc))
+    except Exception as exc:
+        return _reject("connection_resolution_failed", before=before, **_exception_details(exc))
+
+    maximum_method = getattr(destination, "maximumInputs", None)
+    if not callable(maximum_method):
+        maximum_method = getattr(destination, "maxInputs", None)
+    if not callable(maximum_method):
+        return _reject("input_capability_unavailable", before=before, field="maximumInputs")
+    try:
+        maximum_inputs = maximum_method()
+    except Exception as exc:
+        return _reject("input_capability_unavailable", before=before, field="maximumInputs", **_exception_details(exc))
+    if type(maximum_inputs) is not int or maximum_inputs < 0:
+        return _reject(
+            "input_capability_unavailable",
+            before=before,
+            field="maximumInputs",
+            observed_type=type(maximum_inputs).__name__,
+        )
+    if input_index >= maximum_inputs:
+        return _reject(
+            "input_index_out_of_range",
+            before=before,
+            input_index=input_index,
+            maximum_inputs=maximum_inputs,
+        )
+
+    can_set_input = getattr(destination, "canSetInput", None)
+    if not callable(can_set_input):
+        return _reject("input_capability_unavailable", before=before, field="canSetInput")
+    try:
+        input_allowed = can_set_input(input_index, source)
+    except Exception as exc:
+        return _reject("input_capability_unavailable", before=before, field="canSetInput", **_exception_details(exc))
+    if type(input_allowed) is not bool:
+        return _reject(
+            "input_capability_unavailable",
+            before=before,
+            field="canSetInput",
+            observed_type=type(input_allowed).__name__,
+        )
+    if not input_allowed:
+        return _reject(
+            "input_connection_not_allowed",
+            before=before,
+            destination_path=destination_path,
+            input_index=input_index,
+            source_path=source_path,
+        )
+
+    mutation_error = None
+    try:
+        set_input_result = destination.setInput(input_index, source)
+        if set_input_result is not True:
+            code = "set_input_returned_false" if set_input_result is False else "invalid_set_input_result"
+            mutation_error = _error(
+                "mutation",
+                code,
+                return_type=type(set_input_result).__name__,
+            )
+    except Exception as exc:
+        mutation_error = _error("mutation", "set_input_failed", **_exception_details(exc))
+
+    readback = None
+    current_destination = None
+    actual_source = None
+    current_actual_source = None
+    verification_errors = []
+    try:
+        readback, current_destination, actual_source, current_actual_source = probe_input_exact(
+            nuke, destination_path, input_index
+        )
+    except ObservationError as exc:
+        verification_errors.append({"probe": "readback", **_observation_details(exc)})
+    except Exception as exc:
+        verification_errors.append({"probe": "readback", **_exception_details(exc)})
+
+    after = None
+    try:
+        after = scene_digest(nuke)
+    except ObservationError as exc:
+        verification_errors.append({"probe": "scene_digest", **_observation_details(exc)})
+    except Exception as exc:
+        verification_errors.append({"probe": "scene_digest", **_exception_details(exc)})
+
+    effect = "ambiguous"
+    if readback is not None:
+        observed_source = readback["source"]
+        observed_path = observed_source["full_name"] if observed_source is not None else None
+        logical_match = observed_path == source_path
+        effect = "verified" if logical_match else "mismatch"
+        destination_matches = _same_node_handle(destination, current_destination)
+        source_matches = (
+            actual_source is None and current_actual_source is None and source is None
+            if source_path is None
+            else actual_source is not None
+            and current_actual_source is not None
+            and source is not None
+            and _same_node_handle(source, actual_source)
+            and _same_node_handle(source, current_actual_source)
+            and _same_node_handle(actual_source, current_actual_source)
+        )
+        if not destination_matches or not source_matches:
+            verification_errors.append(
+                {
+                    "probe": "readback",
+                    "code": "handle_identity_drift",
+                    "message": "connection handles do not match the current exact graph",
+                    "destination_matches": destination_matches,
+                    "source_matches": source_matches,
+                }
+            )
+            if logical_match:
+                effect = "ambiguous"
+        if logical_match and any(item["probe"] == "scene_digest" for item in verification_errors):
+            effect = "ambiguous"
+
+    error = _combine_mutation_and_verification_errors(mutation_error, verification_errors)
+    return _result(
+        execution_status="failed" if error is not None else "completed",
+        effect_verification=effect,
+        before_scene_digest=before,
+        after_scene_digest=after,
+        readback=readback,
+        mutation_may_have_completed=True,
+        retry_safe=False,
+        error=error,
+    )
+
+
+def _combine_mutation_and_verification_errors(
+    mutation_error: Optional[dict[str, Any]], verification_errors: list[dict[str, Any]]
+) -> Optional[dict[str, Any]]:
+    error = mutation_error
+    if error is not None and verification_errors:
+        error["details"]["verification_errors"] = verification_errors
+    elif error is None and verification_errors:
+        identity_drift = any(item.get("code") == "handle_identity_drift" for item in verification_errors)
+        failed_probes = {item["probe"] for item in verification_errors}
+        if identity_drift:
+            code = "handle_identity_drift"
+        elif failed_probes == {"readback"}:
+            code = "readback_unavailable"
+        elif failed_probes == {"scene_digest"}:
+            code = "after_scene_digest_unavailable"
+        else:
+            code = "verification_failed"
+        error = _error("verification", code, errors=verification_errors)
+    return error

@@ -38,7 +38,7 @@ def test_observation_skill_scripts_are_thin_adapters_to_the_single_owner():
 def test_get_knob_has_additive_typed_declaration_and_read_only_contract():
     tools_file = SKILLS / "nuke-node-graph" / "tools.yaml"
     payload = yaml.safe_load(tools_file.read_text(encoding="utf-8"))
-    assert len(payload["tools"]) == 2
+    assert {tool["name"] for tool in payload["tools"]} >= {"get_knob", "set_knob"}
     declaration = next(tool for tool in payload["tools"] if tool["name"] == "get_knob")
 
     assert declaration["name"] == "get_knob"
@@ -118,3 +118,44 @@ def test_set_knob_documentation_limits_scope_and_states_ordering_premise():
     assert "Root knob mutation is outside this slice" in skill
     assert "sync/main affinity" in skill
     assert "side-effect-free observation" in skill
+
+
+def test_create_and_connect_have_strict_typed_main_thread_contracts():
+    tools_file = SKILLS / "nuke-node-graph" / "tools.yaml"
+    declarations = {tool["name"]: tool for tool in yaml.safe_load(tools_file.read_text(encoding="utf-8"))["tools"]}
+
+    create = declarations["create_node"]
+    assert create["input_schema"]["required"] == [
+        "node_class",
+        "node_name",
+        "parent_path",
+        "expected_scene_digest",
+    ]
+    assert create["input_schema"]["additionalProperties"] is False
+    assert create["input_schema"]["properties"]["node_class"]["minLength"] == 1
+    assert create["input_schema"]["properties"]["node_name"]["pattern"] == "^[^.]+$"
+
+    connect = declarations["connect_input"]
+    assert connect["input_schema"]["required"] == [
+        "destination_path",
+        "input_index",
+        "source_path",
+        "expected_scene_digest",
+    ]
+    assert connect["input_schema"]["additionalProperties"] is False
+    assert connect["input_schema"]["properties"]["input_index"] == {
+        "type": "integer",
+        "minimum": 0,
+    }
+    assert connect["input_schema"]["properties"]["source_path"]["type"] == ["string", "null"]
+
+    for declaration in (create, connect):
+        expected = declaration["input_schema"]["properties"]["expected_scene_digest"]
+        assert expected["properties"]["version"]["const"] == "nuke-scene-v1"
+        assert expected["properties"]["state"]["const"] == "available"
+        assert expected["properties"]["omissions"]["maxItems"] == 0
+        assert declaration["read_only"] is False
+        assert declaration["destructive"] is True
+        assert declaration["idempotent"] is False
+        assert declaration["execution"] == "sync"
+        assert declaration["affinity"] == "main"

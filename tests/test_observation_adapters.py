@@ -160,3 +160,89 @@ def test_set_knob_adapter_preserves_non_verified_outcomes_as_outer_error(monkeyp
 
     assert result["success"] is False
     assert result["context"] == payload
+
+
+def test_create_node_adapter_passes_typed_identity_and_returns_verified_success(monkeypatch):
+    module = _load_adapter("nuke-node-graph/scripts/create_node.py")
+    fake_nuke = ModuleType("nuke")
+    monkeypatch.setitem(sys.modules, "nuke", fake_nuke)
+    payload = _mutation_result()
+    module.create_node = MagicMock(return_value=payload)
+    expected_digest = {
+        "version": "nuke-scene-v1",
+        "algorithm": "sha256",
+        "value": "a" * 64,
+        "state": "available",
+        "omissions": [],
+    }
+
+    result = module.main.__wrapped__("VendorNode", "Beauty", "Comp", expected_digest, ignored="metadata")
+
+    module.create_node.assert_called_once_with(
+        fake_nuke,
+        node_class="VendorNode",
+        node_name="Beauty",
+        parent_path="Comp",
+        expected_scene_digest=expected_digest,
+    )
+    assert result["success"] is True
+    assert result["context"] == payload
+    assert "metadata" not in str(result)
+
+
+def test_connect_input_adapter_passes_null_source_as_typed_disconnect(monkeypatch):
+    module = _load_adapter("nuke-node-graph/scripts/connect_input.py")
+    fake_nuke = ModuleType("nuke")
+    monkeypatch.setitem(sys.modules, "nuke", fake_nuke)
+    payload = _mutation_result()
+    module.connect_input = MagicMock(return_value=payload)
+    expected_digest = {
+        "version": "nuke-scene-v1",
+        "algorithm": "sha256",
+        "value": "a" * 64,
+        "state": "available",
+        "omissions": [],
+    }
+
+    result = module.main.__wrapped__("Comp.Merge1", 1, None, expected_digest)
+
+    module.connect_input.assert_called_once_with(
+        fake_nuke,
+        destination_path="Comp.Merge1",
+        input_index=1,
+        source_path=None,
+        expected_scene_digest=expected_digest,
+    )
+    assert result["success"] is True
+    assert result["message"] == "Disconnected and verified Nuke input"
+
+
+def test_connect_input_adapter_reports_connected_success_for_non_null_source(monkeypatch):
+    module = _load_adapter("nuke-node-graph/scripts/connect_input.py")
+    fake_nuke = ModuleType("nuke")
+    monkeypatch.setitem(sys.modules, "nuke", fake_nuke)
+    payload = _mutation_result()
+    module.connect_input = MagicMock(return_value=payload)
+
+    result = module.main.__wrapped__("Comp.Merge1", 1, "Sources.Read1", {})
+
+    assert result["success"] is True
+    assert result["message"] == "Connected and verified Nuke input"
+
+
+@pytest.mark.parametrize("adapter", ["create_node", "connect_input"])
+@pytest.mark.parametrize(("status", "effect"), [("completed", "mismatch"), ("failed", "verified")])
+def test_graph_mutation_adapters_never_outer_success_non_verified_outcomes(monkeypatch, adapter, status, effect):
+    module = _load_adapter("nuke-node-graph/scripts/{}.py".format(adapter))
+    fake_nuke = ModuleType("nuke")
+    monkeypatch.setitem(sys.modules, "nuke", fake_nuke)
+    payload = _mutation_result(status, effect, {"phase": "mutation", "code": "probe", "details": {}})
+    setattr(module, adapter, MagicMock(return_value=payload))
+
+    if adapter == "create_node":
+        result = module.main.__wrapped__("NoOp", "Node", "Root", {})
+    else:
+        result = module.main.__wrapped__("Merge1", 0, None, {})
+
+    assert result["success"] is False
+    assert result["context"] == payload

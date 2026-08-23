@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, TypedDic
 
 DEFAULT_NODE_BOUND = 10_000
 MAX_KNOBS_PER_NODE = 4096
-MAX_INPUT_SLOTS_PER_NODE = 512
+TOPOLOGY_RESPONSE_BOUND = 512
 MAX_VALUE_DEPTH = 8
 MAX_VALUE_ITEMS = 256
 MAX_STRING_CHARS = 16_384
@@ -60,6 +60,7 @@ class GraphObservation(TypedDict):
     complete: bool
     bound: int
     bounds: Dict[str, int]
+    observation_omissions: List[Dict[str, str]]
     scene_digest: Digest
 
 
@@ -81,6 +82,12 @@ KnobObservation = TypedDict(
         "enum": List[str],
         "missing_fields": List[str],
     },
+)
+
+NodeIdentity = TypedDict("NodeIdentity", {"name": str, "full_name": str, "class": str})
+InputObservation = TypedDict(
+    "InputObservation",
+    {"destination": NodeIdentity, "input_index": int, "source": Optional[NodeIdentity]},
 )
 
 
@@ -248,6 +255,13 @@ def _resolve_exact_node(nodes: Sequence[Any], requested_path: str) -> Any:
             matches=sorted(_full_name(node) for node in exact),
         )
     raise ObservationError("node_not_found", "node was not found", node=requested_path)
+
+
+def _node_identity(node: Any) -> NodeIdentity:
+    node_class = _node_class(node)
+    if node_class is None:
+        raise ObservationError("observation_unavailable", "node class is unavailable", field="node.class")
+    return {"name": _local_name(node), "full_name": _full_name(node), "class": node_class}
 
 
 def _resolve_knob(
@@ -448,6 +462,8 @@ def _graph_state(
     List[str],
     List[Dict[str, str]],
     List[Dict[str, str]],
+    List[Dict[str, str]],
+    bool,
 ]:
     paths = [_full_name(node) for node in nodes]
     seen_paths = set()
@@ -463,19 +479,12 @@ def _graph_state(
 
     outputs: Dict[str, List[Dict[str, Any]]] = {path: [] for path in paths}
     inputs_by_path: Dict[str, List[Dict[str, Any]]] = {}
+    response_inputs_by_path: Dict[str, List[Dict[str, Any]]] = {}
+    topology_response_omissions: List[Dict[str, str]] = []
     for node, path in zip(nodes, paths):
         input_count, count_available = _optional_call(node, "inputs")
         if not count_available or not isinstance(input_count, int) or isinstance(input_count, bool) or input_count < 0:
             raise ObservationError("topology_unavailable", "node input count is unavailable", node=path)
-        if input_count > MAX_INPUT_SLOTS_PER_NODE:
-            raise ObservationError(
-                "observation_limit_exceeded",
-                "node input slot count exceeds the observation bound",
-                resource="input_slots_per_node",
-                node=path,
-                bound=MAX_INPUT_SLOTS_PER_NODE,
-                observed_at_least=input_count,
-            )
         slots = []
         for index in range(input_count):
             source, source_available = _optional_call(node, "input", index)
@@ -499,16 +508,26 @@ def _graph_state(
             if source_path is not None:
                 outputs[source_path].append({"node": path, "input_index": index})
         inputs_by_path[path] = slots
+        response_inputs_by_path[path] = slots[:TOPOLOGY_RESPONSE_BOUND]
+        if len(slots) > TOPOLOGY_RESPONSE_BOUND:
+            topology_response_omissions.append({"node": path, "field": "inputs", "reason": "response_bound_exceeded"})
 
     response_nodes: List[Dict[str, Any]] = []
     digest_nodes: List[Dict[str, Any]] = []
     scene_omissions: List[Dict[str, str]] = []
-    observation_omissions: List[Dict[str, str]] = []
+    selection_omissions: List[Dict[str, str]] = []
+    graph_observation_omissions: List[Dict[str, str]] = list(topology_response_omissions)
     selected_paths: List[str] = []
     for node, path in sorted(zip(nodes, paths), key=lambda item: item[1]):
         missing_fields: List[str] = []
         group_path = path.rsplit(".", 1)[0] if "." in path else ""
-        node_outputs = sorted(outputs[path], key=lambda item: (item["node"], item["input_index"]))
+        all_node_outputs = sorted(outputs[path], key=lambda item: (item["node"], item["input_index"]))
+        node_outputs = all_node_outputs[:TOPOLOGY_RESPONSE_BOUND]
+        if len(all_node_outputs) > TOPOLOGY_RESPONSE_BOUND:
+            missing_fields.append("outputs")
+            graph_observation_omissions.append({"node": path, "field": "outputs", "reason": "response_bound_exceeded"})
+        if len(inputs_by_path[path]) > TOPOLOGY_RESPONSE_BOUND:
+            missing_fields.append("inputs")
         node_class = _node_class(node)
         if node_class is None:
             missing_fields.append("class")
@@ -528,7 +547,7 @@ def _graph_state(
         else:
             selected = None
             missing_fields.append("selected")
-            observation_omissions.append({"node": path, "field": "selected", "reason": "selection_state_unavailable"})
+            selection_omissions.append({"node": path, "field": "selected", "reason": "selection_state_unavailable"})
         response_node = {
             "name": _local_name(node),
             "class": node_class,
@@ -536,7 +555,7 @@ def _graph_state(
             "group_path": group_path,
             "selected": selected,
             "position": position,
-            "inputs": inputs_by_path[path],
+            "inputs": response_inputs_by_path[path],
             "outputs": node_outputs,
             "missing_fields": sorted(missing_fields),
         }
@@ -551,12 +570,21 @@ def _graph_state(
                 "group_path": group_path,
                 "position": response_node["position"],
                 "inputs": inputs_by_path[path],
-                "outputs": node_outputs,
+                "outputs": all_node_outputs,
                 "knobs": knob_state,
             }
         )
     digest_nodes.sort(key=lambda item: item["full_name"])
-    return response_nodes, digest_nodes, selected_paths, scene_omissions, observation_omissions
+    graph_complete = not graph_observation_omissions
+    return (
+        response_nodes,
+        digest_nodes,
+        selected_paths,
+        scene_omissions,
+        selection_omissions,
+        graph_observation_omissions,
+        graph_complete,
+    )
 
 
 def _legacy_selected_names(nuke: Any, missing_fields: List[str]) -> Tuple[List[str], List[Dict[str, str]]]:
@@ -574,7 +602,15 @@ def _snapshot(nuke: Any, bound: int) -> Dict[str, Any]:
     path, path_omissions = _script_path(nuke, missing_fields)
     root, frame_fields = _root_state(root_object, missing_fields)
     selected_nodes, legacy_selection_omissions = _legacy_selected_names(nuke, missing_fields)
-    response_nodes, digest_nodes, selected_paths, scene_omissions, selection_omissions = _graph_state(nodes)
+    (
+        response_nodes,
+        digest_nodes,
+        selected_paths,
+        scene_omissions,
+        selection_omissions,
+        graph_observation_omissions,
+        graph_complete,
+    ) = _graph_state(nodes)
     persistent_root_knobs, root_omissions = _persistent_knob_map(root_object, "Root", excluded_knobs=("name",))
     scene_omissions.extend(root_omissions)
     persistent_scene = {
@@ -590,6 +626,8 @@ def _snapshot(nuke: Any, bound: int) -> Dict[str, Any]:
         "nodes": response_nodes,
         "missing_fields": sorted(set(missing_fields)),
         "observation_omissions": [*path_omissions, *legacy_selection_omissions, *selection_omissions],
+        "graph_observation_omissions": graph_observation_omissions,
+        "graph_complete": graph_complete,
         "scene_digest": _canonical_digest("nuke-scene-v1", persistent_scene, omissions=scene_omissions),
     }
 
@@ -715,6 +753,107 @@ def resolve_exact_knob(
     return _resolve_knob(nuke, node_path, knob_name, bound=bound, exact_path=True)
 
 
+def resolve_create_parent(
+    nuke: Any,
+    parent_path: str,
+    desired_node_path: str,
+    *,
+    bound: int = DEFAULT_NODE_BOUND,
+) -> Any:
+    """Resolve an exact current creation parent and reject an occupied desired path."""
+    root = _root(nuke)
+    nodes = _bounded_nodes(nuke, root, bound)
+    if any(_full_name(node) == desired_node_path for node in nodes):
+        raise ObservationError("node_already_exists", "desired node path already exists", node=desired_node_path)
+    parent = root if parent_path == "Root" else _resolve_exact_node(nodes, parent_path)
+    if not callable(getattr(parent, "run", None)):
+        raise ObservationError("invalid_parent_node", "creation parent is not a Nuke group", node=parent_path)
+    return parent
+
+
+def resolve_exact_connection(
+    nuke: Any,
+    destination_path: str,
+    source_path: Optional[str],
+    *,
+    bound: int = DEFAULT_NODE_BOUND,
+) -> Tuple[Any, Optional[Any]]:
+    """Resolve destination and optional source from one exact recursive graph enumeration."""
+    nodes = _bounded_nodes(nuke, _root(nuke), bound)
+    destination = _resolve_exact_node(nodes, destination_path)
+    source = _resolve_exact_node(nodes, source_path) if source_path is not None else None
+    return destination, source
+
+
+def get_node_exact(nuke: Any, node_path: str, *, bound: int = DEFAULT_NODE_BOUND) -> NodeIdentity:
+    """Read one current node identity by exact recursive full path."""
+    identity, _node = probe_node_exact(nuke, node_path, bound=bound)
+    return identity
+
+
+def probe_node_exact(nuke: Any, node_path: str, *, bound: int = DEFAULT_NODE_BOUND) -> Tuple[NodeIdentity, Any]:
+    """Read one exact node identity together with its current raw handle."""
+    nodes = _bounded_nodes(nuke, _root(nuke), bound)
+    node = _resolve_exact_node(nodes, node_path)
+    return _node_identity(node), node
+
+
+def get_input_exact(
+    nuke: Any,
+    destination_path: str,
+    input_index: int,
+    *,
+    bound: int = DEFAULT_NODE_BOUND,
+) -> InputObservation:
+    """Read one input slot from an exact current destination node."""
+    readback, _destination, _input_source, _current_source = probe_input_exact(
+        nuke, destination_path, input_index, bound=bound
+    )
+    return readback
+
+
+def probe_input_exact(
+    nuke: Any,
+    destination_path: str,
+    input_index: int,
+    *,
+    bound: int = DEFAULT_NODE_BOUND,
+) -> Tuple[InputObservation, Any, Optional[Any], Optional[Any]]:
+    """Read one exact input relation and retain handles for mutation correlation."""
+    nodes = _bounded_nodes(nuke, _root(nuke), bound)
+    destination = _resolve_exact_node(nodes, destination_path)
+    try:
+        source = destination.input(input_index)
+    except Exception as exc:
+        try:
+            cause_message = str(exc)
+        except Exception:
+            cause_message = "exception message unavailable"
+        raise ObservationError(
+            "topology_unavailable",
+            "destination input slot is unavailable",
+            node=destination_path,
+            input_index=input_index,
+            cause={"exception_type": type(exc).__name__, "message": cause_message[:1_024]},
+        ) from None
+    source_identity = None
+    current_source = None
+    if source is not None:
+        source_path = _full_name(source)
+        current_source = _resolve_exact_node(nodes, source_path)
+        source_identity = _node_identity(current_source)
+    return (
+        {
+            "destination": _node_identity(destination),
+            "input_index": input_index,
+            "source": source_identity,
+        },
+        destination,
+        source,
+        current_source,
+    )
+
+
 def get_knob_exact(nuke: Any, node_path: str, knob_name: str, *, bound: int = DEFAULT_NODE_BOUND) -> KnobObservation:
     """Read one knob using exact recursive node-path resolution only."""
     return get_knob(nuke, node_path, knob_name, bound=bound, exact_path=True)
@@ -774,20 +913,21 @@ def inspect_script(nuke: Any, *, bound: int = DEFAULT_NODE_BOUND) -> ScriptObser
 
 
 def list_nodes(nuke: Any, *, bound: int = DEFAULT_NODE_BOUND) -> GraphObservation:
-    """Return the complete recursive node graph or fail when its bound is exceeded."""
+    """Return bounded recursive graph detail plus a complete persistent scene digest."""
     snapshot = _snapshot(nuke, bound)
     return {
         "node_count": len(snapshot["nodes"]),
         "nodes": snapshot["nodes"],
-        "complete": True,
+        "complete": snapshot["graph_complete"],
         "bound": bound,
         "bounds": {
             "nodes": bound,
             "knobs_per_node": MAX_KNOBS_PER_NODE,
-            "input_slots_per_node": MAX_INPUT_SLOTS_PER_NODE,
+            "input_slots_per_node": TOPOLOGY_RESPONSE_BOUND,
             "value_items": MAX_VALUE_ITEMS,
             "value_depth": MAX_VALUE_DEPTH,
             "string_chars": MAX_STRING_CHARS,
         },
+        "observation_omissions": snapshot["graph_observation_omissions"],
         "scene_digest": snapshot["scene_digest"],
     }

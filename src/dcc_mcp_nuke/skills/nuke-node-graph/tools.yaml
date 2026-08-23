@@ -236,3 +236,181 @@ tools:
     affinity: main
     timeout_hint_secs: 15
     source_file: scripts/set_knob.py
+  - name: create_node
+    description: Create one arbitrary Nuke class under an exact parent and verify the actual full path and class.
+    input_schema:
+      type: object
+      required: [node_class, node_name, parent_path, expected_scene_digest]
+      additionalProperties: false
+      properties:
+        node_class: {type: string, minLength: 1, description: Arbitrary exact Nuke node class.}
+        node_name: {type: string, minLength: 1, pattern: "^[^.]+$", description: Exact desired local node name.}
+        parent_path: {type: string, minLength: 1, description: Exact recursive Group path, or Root.}
+        expected_scene_digest:
+          type: object
+          required: [version, algorithm, value, state, omissions]
+          additionalProperties: false
+          properties:
+            version: {const: nuke-scene-v1}
+            algorithm: {const: sha256}
+            value: {type: string, pattern: "^[0-9a-f]{64}$"}
+            state: {const: available}
+            omissions: {type: array, maxItems: 0}
+    output_schema:
+      $ref: "#/$defs/skill_response"
+      $defs:
+        skill_response:
+          type: object
+          required: [success, message, prompt, error, context]
+          additionalProperties: false
+          properties:
+            success: {type: boolean}
+            message: {type: string}
+            prompt: {type: [string, "null"]}
+            error: {type: [string, "null"]}
+            context: {$ref: "#/$defs/mutation_context"}
+        digest:
+          type: object
+          required: [version, algorithm, value, state, omissions]
+          additionalProperties: false
+          properties:
+            version: {const: nuke-scene-v1}
+            algorithm: {const: sha256}
+            value: {type: string}
+            state: {type: string, enum: [available, partial]}
+            omissions: {type: array, items: {type: object, additionalProperties: true}}
+        node_identity:
+          type: object
+          required: [name, full_name, class]
+          additionalProperties: false
+          properties:
+            name: {type: string}
+            full_name: {type: string}
+            class: {type: string}
+        mutation_error:
+          type: object
+          required: [phase, code, details]
+          additionalProperties: false
+          properties:
+            phase: {type: string, enum: [precondition, mutation, verification]}
+            code: {type: string}
+            details: {type: object, additionalProperties: true}
+        mutation_context:
+          type: object
+          required: [execution_status, effect_verification, before_scene_digest, after_scene_digest, readback, mutation_may_have_completed, retry_safe, error]
+          additionalProperties: false
+          properties:
+            execution_status: {type: string, enum: [rejected, completed, failed]}
+            effect_verification: {type: string, enum: [verified, mismatch, ambiguous]}
+            before_scene_digest:
+              oneOf: [{$ref: "#/$defs/digest"}, {type: "null"}]
+            after_scene_digest:
+              oneOf: [{$ref: "#/$defs/digest"}, {type: "null"}]
+            readback:
+              oneOf: [{$ref: "#/$defs/node_identity"}, {type: "null"}]
+            mutation_may_have_completed: {type: boolean}
+            retry_safe: {type: boolean}
+            error:
+              oneOf: [{$ref: "#/$defs/mutation_error"}, {type: "null"}]
+    read_only: false
+    destructive: true
+    idempotent: false
+    execution: sync
+    affinity: main
+    timeout_hint_secs: 15
+    source_file: scripts/create_node.py
+  - name: connect_input
+    description: Connect or disconnect one host-capable nonnegative input slot between exact Nuke paths and verify it.
+    input_schema:
+      type: object
+      required: [destination_path, input_index, source_path, expected_scene_digest]
+      additionalProperties: false
+      properties:
+        destination_path: {type: string, minLength: 1, description: Exact full recursive destination node path.}
+        input_index: {type: integer, minimum: 0}
+        source_path:
+          type: [string, "null"]
+          minLength: 1
+          description: Exact full recursive source path, or null to disconnect the slot.
+        expected_scene_digest:
+          type: object
+          required: [version, algorithm, value, state, omissions]
+          additionalProperties: false
+          properties:
+            version: {const: nuke-scene-v1}
+            algorithm: {const: sha256}
+            value: {type: string, pattern: "^[0-9a-f]{64}$"}
+            state: {const: available}
+            omissions: {type: array, maxItems: 0}
+    output_schema:
+      $ref: "#/$defs/skill_response"
+      $defs:
+        skill_response:
+          type: object
+          required: [success, message, prompt, error, context]
+          additionalProperties: false
+          properties:
+            success: {type: boolean}
+            message: {type: string}
+            prompt: {type: [string, "null"]}
+            error: {type: [string, "null"]}
+            context: {$ref: "#/$defs/mutation_context"}
+        digest:
+          type: object
+          required: [version, algorithm, value, state, omissions]
+          additionalProperties: false
+          properties:
+            version: {const: nuke-scene-v1}
+            algorithm: {const: sha256}
+            value: {type: string}
+            state: {type: string, enum: [available, partial]}
+            omissions: {type: array, items: {type: object, additionalProperties: true}}
+        node_identity:
+          type: object
+          required: [name, full_name, class]
+          additionalProperties: false
+          properties:
+            name: {type: string}
+            full_name: {type: string}
+            class: {type: string}
+        input_readback:
+          type: object
+          required: [destination, input_index, source]
+          additionalProperties: false
+          properties:
+            destination: {$ref: "#/$defs/node_identity"}
+            input_index: {type: integer, minimum: 0}
+            source:
+              oneOf: [{$ref: "#/$defs/node_identity"}, {type: "null"}]
+        mutation_error:
+          type: object
+          required: [phase, code, details]
+          additionalProperties: false
+          properties:
+            phase: {type: string, enum: [precondition, mutation, verification]}
+            code: {type: string}
+            details: {type: object, additionalProperties: true}
+        mutation_context:
+          type: object
+          required: [execution_status, effect_verification, before_scene_digest, after_scene_digest, readback, mutation_may_have_completed, retry_safe, error]
+          additionalProperties: false
+          properties:
+            execution_status: {type: string, enum: [rejected, completed, failed]}
+            effect_verification: {type: string, enum: [verified, mismatch, ambiguous]}
+            before_scene_digest:
+              oneOf: [{$ref: "#/$defs/digest"}, {type: "null"}]
+            after_scene_digest:
+              oneOf: [{$ref: "#/$defs/digest"}, {type: "null"}]
+            readback:
+              oneOf: [{$ref: "#/$defs/input_readback"}, {type: "null"}]
+            mutation_may_have_completed: {type: boolean}
+            retry_safe: {type: boolean}
+            error:
+              oneOf: [{$ref: "#/$defs/mutation_error"}, {type: "null"}]
+    read_only: false
+    destructive: true
+    idempotent: false
+    execution: sync
+    affinity: main
+    timeout_hint_secs: 15
+    source_file: scripts/connect_input.py

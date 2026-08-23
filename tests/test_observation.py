@@ -525,7 +525,7 @@ def test_topology_source_outside_full_root_graph_is_structured_failure():
     assert raised.value.details == {"node": "Inside", "input_index": 0, "source": "External"}
 
 
-def test_per_node_knob_and_input_slot_bounds_fail_without_partial_graph():
+def test_per_node_knob_bound_fails_without_partial_graph_but_topology_response_truncates():
     knob_bound = 4096
     knobs = {"knob_{}".format(index): FakeKnob(index) for index in range(knob_bound + 1)}
     with pytest.raises(ObservationError) as knob_limit:
@@ -533,8 +533,7 @@ def test_per_node_knob_and_input_slot_bounds_fail_without_partial_graph():
 
     input_bound = 512
     many_inputs = FakeNode("ManyInputs").set_inputs(*([None] * (input_bound + 1)))
-    with pytest.raises(ObservationError) as input_limit:
-        list_nodes(FakeNuke([many_inputs]))
+    large_topology = list_nodes(FakeNuke([many_inputs]))
 
     assert knob_limit.value.code == "observation_limit_exceeded"
     assert knob_limit.value.details == {
@@ -543,13 +542,32 @@ def test_per_node_knob_and_input_slot_bounds_fail_without_partial_graph():
         "bound": knob_bound,
         "observed_at_least": knob_bound + 1,
     }
-    assert input_limit.value.code == "observation_limit_exceeded"
-    assert input_limit.value.details == {
-        "resource": "input_slots_per_node",
-        "node": "ManyInputs",
-        "bound": input_bound,
-        "observed_at_least": input_bound + 1,
-    }
+    assert large_topology["scene_digest"]["state"] == "available"
+    assert large_topology["complete"] is False
+    assert len(large_topology["nodes"][0]["inputs"]) == input_bound
+    assert "inputs" in large_topology["nodes"][0]["missing_fields"]
+    assert large_topology["observation_omissions"] == [
+        {"node": "ManyInputs", "field": "inputs", "reason": "response_bound_exceeded"}
+    ]
+    assert inspect_script(FakeNuke([many_inputs]))["observation_digest"]["state"] == "available"
+
+
+def test_scene_digest_includes_connections_beyond_the_topology_response_bound():
+    input_bound = 512
+    source_a = FakeNode("Read1", "Read")
+    destination_a = FakeNode("Merge1", "Merge2").set_inputs(*([None] * input_bound), source_a)
+    source_b = FakeNode("Read1", "Read")
+    destination_b = FakeNode("Merge1", "Merge2").set_inputs(*([None] * (input_bound + 1)))
+
+    connected = list_nodes(FakeNuke([source_a, destination_a]))
+    disconnected = list_nodes(FakeNuke([source_b, destination_b]))
+    connected_destination = next(node for node in connected["nodes"] if node["full_name"] == "Merge1")
+    disconnected_destination = next(node for node in disconnected["nodes"] if node["full_name"] == "Merge1")
+
+    assert connected_destination["inputs"] == disconnected_destination["inputs"]
+    assert connected["scene_digest"]["state"] == "available"
+    assert disconnected["scene_digest"]["state"] == "available"
+    assert connected["scene_digest"] != disconnected["scene_digest"]
 
 
 @pytest.mark.parametrize(

@@ -1,8 +1,8 @@
 ---
 name: nuke-node-graph
 description: >-
-  Host skill - inspect exact Nuke nodes and knob state, or perform one typed,
-  preconditioned knob mutation with immediate readback.
+  Host skill - inspect exact Nuke nodes and knob state, or perform typed,
+  preconditioned node creation, knob, and input mutations with immediate readback.
 license: MIT
 compatibility: "Nuke Python API; dcc-mcp-core 0.19+"
 allowed-tools: Python
@@ -43,3 +43,26 @@ automatic retry.
 Root knob mutation is outside this slice and is not claimed here.
 
 Its availability does not satisfy the separately required Core C1.2b gate.
+
+Use `nuke_node_graph__create_node` with an arbitrary exact Nuke class, an exact
+desired local name, and an exact recursive Group path (or `Root`). It does not
+accept initial knob values; compose the verified result's after digest with
+`set_knob` so a partial create is never hidden inside knob setup. Creation
+uses the resolved Group's `run` context, reads the desired full path and actual
+class back from the current Root graph, and correlates that current node with
+the handle returned by `createNode`.
+
+Use `nuke_node_graph__connect_input` with exact destination and source paths and
+a nonnegative input index. Pass `source_path: null` to disconnect that slot.
+After exact current resolution, the tool validates the destination's
+`maximumInputs` and `canSetInput` capability instead of imposing a provider
+class or slot allowlist. It calls `setInput` once, requires its boolean success,
+then reads the actual current `destination.input(index)` relation back and
+correlates all involved handles. It never resolves duplicate local names or
+depends on the current Group.
+
+All mutation tools require the complete available `nuke-scene-v1` digest before
+resolution and mutation. A mutation exception still triggers bounded readback
+and after-digest probes; `mutation_may_have_completed` remains visible. Only
+`completed` plus `verified` is outer success. Never blindly retry a result with
+`retry_safe: false`; these tools perform no automatic Undo or rollback.
