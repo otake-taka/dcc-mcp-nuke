@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import runpy
+import ast
 from pathlib import Path
 
 SCRIPT = (
@@ -14,12 +14,13 @@ SCRIPT = (
 )
 
 
-def test_unsaved_nuke_script_has_empty_path():
-    namespace = runpy.run_path(str(SCRIPT))
+def test_inspect_script_delegates_all_observation_to_the_shared_owner():
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    imports = {
+        name.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == "dcc_mcp_nuke.observation"
+        for name in node.names
+    }
 
-    class UnsavedNuke:
-        @staticmethod
-        def scriptName():
-            raise RuntimeError("no filename available, have you saved?")
-
-    assert namespace["_script_path"](UnsavedNuke()) == ""
+    assert imports >= {"ObservationError", "inspect_script"}

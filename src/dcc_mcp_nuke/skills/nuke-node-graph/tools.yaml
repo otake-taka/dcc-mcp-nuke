@@ -1,0 +1,84 @@
+tools:
+  - name: get_knob
+    description: Read one bounded JSON-safe Nuke knob value and its state without modifying the graph.
+    input_schema:
+      type: object
+      required: [node_name, knob_name]
+      additionalProperties: false
+      properties:
+        node_name:
+          type: string
+          minLength: 1
+          description: Exact full node path, or an unambiguous local node name.
+        knob_name: {type: string, minLength: 1, description: Exact knob name.}
+    output_schema:
+      $ref: "#/$defs/skill_response"
+      $defs:
+        skill_response:
+          type: object
+          required: [success, message, prompt, error, context]
+          additionalProperties: false
+          properties:
+            success: {type: boolean}
+            message: {type: string}
+            prompt: {type: [string, "null"]}
+            error: {type: [string, "null"]}
+            context:
+              oneOf:
+                - {$ref: "#/$defs/knob_context"}
+                - {type: object, required: [code], additionalProperties: true}
+        knob_context:
+          type: object
+          required:
+            - node
+            - knob
+            - value
+            - value_state
+            - value_issues
+            - class
+            - visible
+            - enabled
+            - animated
+            - expression
+            - linked
+            - array_size
+            - enum
+            - missing_fields
+          additionalProperties: false
+          properties:
+            node:
+              type: object
+              required: [name, full_name, class]
+              additionalProperties: false
+              properties:
+                name: {type: string}
+                full_name: {type: string}
+                class: {type: string}
+            knob: {type: string}
+            value: {}
+            value_state:
+              type: string
+              enum: [available, partial, truncated, unsupported, unavailable, non_finite]
+            value_issues:
+              type: array
+              items: {type: object, additionalProperties: true}
+            class: {type: string}
+            visible: {type: [boolean, "null"]}
+            enabled: {type: [boolean, "null"]}
+            animated: {type: [boolean, "null"]}
+            expression: {type: boolean}
+            linked: {type: boolean}
+            array_size: {type: integer, minimum: 0}
+            enum:
+              type: array
+              items: {type: string}
+            missing_fields:
+              type: array
+              items: {type: string}
+    read_only: true
+    destructive: false
+    idempotent: true
+    execution: sync
+    affinity: main
+    timeout_hint_secs: 15
+    source_file: scripts/get_knob.py
