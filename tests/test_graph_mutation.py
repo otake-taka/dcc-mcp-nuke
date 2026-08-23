@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from dcc_mcp_nuke.mutation import connect_input, create_node
+from dcc_mcp_nuke.mutation import connect_input, create_node, delete_node
 from dcc_mcp_nuke.observation import list_nodes
 
 
@@ -155,6 +155,10 @@ class FakeNuke:
         self.apply_before_create_error = False
         self.created_class = None
         self.created_name = None
+        self.delete_calls = []
+        self.delete_error = None
+        self.apply_before_delete_error = False
+        self.delete_replacement = None
         for node in [self._root, *self._nodes]:
             node._nuke = self
 
@@ -180,6 +184,17 @@ class FakeNuke:
         if self.create_error:
             raise RuntimeError(self.create_error)
         return node
+
+    def delete(self, node):
+        self.delete_calls.append(node)
+        if self.delete_error and not self.apply_before_delete_error:
+            raise RuntimeError(self.delete_error)
+        self._nodes = [candidate for candidate in self._nodes if candidate is not node]
+        if self.delete_replacement is not None:
+            self.delete_replacement._nuke = self
+            self._nodes.append(self.delete_replacement)
+        if self.delete_error:
+            raise RuntimeError(self.delete_error)
 
 
 class SequencedNuke(FakeNuke):
@@ -210,10 +225,347 @@ class ReadbackFailureNuke(FakeNuke):
         return super().allNodes(filter=filter, group=group, recurseGroups=recurseGroups)
 
 
+class ThrowingDeleteLookupNuke(FakeNuke):
+    @property
+    def delete(self):
+        raise RuntimeError("private delete lookup failure:" + "x" * 2_000)
+
+
+class PropertyDeleteNuke(FakeNuke):
+    def __init__(self, nodes=(), *, apply_before_error):
+        super().__init__(nodes)
+        self.apply_before_error = apply_before_error
+        self.delete_lookup_calls = 0
+
+    @property
+    def delete(self):
+        self.delete_lookup_calls += 1
+
+        def invoke(node):
+            self.delete_calls.append(node)
+            if self.apply_before_error:
+                self._nodes.remove(node)
+            raise RuntimeError("callable delete failure")
+
+        return invoke
+
+
 def _expected_digest(nuke):
     digest = list_nodes(nuke)["scene_digest"]
     assert digest["state"] == "available"
     return digest
+
+
+def _identity(node):
+    return {"name": node.name(), "full_name": node.fullName(), "class": node.Class()}
+
+
+def test_delete_node_removes_one_exact_arbitrary_node_and_verifies_absence():
+    target = FakeNode("Comp.VendorBeauty", "VendorCustomNode")
+    nuke = FakeNuke([target])
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.VendorBeauty",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert nuke.delete_calls == [target]
+    assert result["execution_status"] == "completed"
+    assert result["effect_verification"] == "verified"
+    assert result["readback"] == {"node_path": "Comp.VendorBeauty", "state": "absent"}
+    assert result["mutation_may_have_completed"] is True
+    assert result["retry_safe"] is False
+    assert result["error"] is None
+
+
+@pytest.mark.parametrize(
+    ("node_path", "expected_identity", "code"),
+    [
+        ("", {"name": "Node", "full_name": "Node", "class": "NoOp"}, "invalid_node_path"),
+        ("Root", {"name": "Root", "full_name": "Root", "class": "Root"}, "root_delete_forbidden"),
+        ("Node", {"name": "Node", "full_name": "Node"}, "invalid_expected_node_identity"),
+        (
+            "Node",
+            {"name": "Node", "full_name": "Node", "class": "NoOp", "extra": "value"},
+            "invalid_expected_node_identity",
+        ),
+        ("Node", {"name": "", "full_name": "Node", "class": "NoOp"}, "invalid_expected_node_identity"),
+        (
+            "Node",
+            {"name": "Node", "full_name": "Elsewhere.Node", "class": "NoOp"},
+            "expected_node_path_mismatch",
+        ),
+    ],
+)
+def test_delete_node_rejects_invalid_or_root_identity_before_observation(node_path, expected_identity, code):
+    target = FakeNode("Node")
+    nuke = FakeNuke([target])
+
+    result = delete_node(
+        nuke,
+        node_path=node_path,
+        expected_node_identity=expected_identity,
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert nuke.delete_calls == []
+    assert result["execution_status"] == "rejected"
+    assert result["before_scene_digest"] is None
+    assert result["error"]["code"] == code
+
+
+def test_delete_node_rejects_stale_digest_before_exact_node_resolution():
+    detached = FakeNode("Comp.Target", "NoOp")
+    current = FakeNode("Comp.Target", "NoOp")
+    expected = _expected_digest(FakeNuke([current]))
+    stale = copy.deepcopy(expected)
+    stale["value"] = "0" * 64 if expected["value"] != "0" * 64 else "1" * 64
+    nuke = SequencedNuke([current], [[detached], None])
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(current),
+        expected_scene_digest=stale,
+    )
+
+    assert nuke.delete_calls == []
+    assert result["execution_status"] == "rejected"
+    assert result["error"]["code"] == "stale_scene_digest"
+
+
+@pytest.mark.parametrize("field", ["name", "class"])
+def test_delete_node_exact_expected_identity_is_a_material_delete_gate(field):
+    target = FakeNode("Comp.Target", "VendorNode")
+    nuke = FakeNuke([target])
+    expected_identity = _identity(target)
+    expected_identity[field] = "different"
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=expected_identity,
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert nuke.delete_calls == []
+    assert result["execution_status"] == "rejected"
+    assert result["error"]["code"] == "stale_node_identity"
+    assert result["readback"] == {**_identity(target), "state": "present"}
+
+
+@pytest.mark.parametrize(
+    ("apply_before_error", "effect", "readback_state"),
+    [(True, "verified", "absent"), (False, "mismatch", "present")],
+)
+def test_delete_node_exception_still_probes_exact_absence(apply_before_error, effect, readback_state):
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = FakeNuke([target])
+    nuke.delete_error = "private delete failure"
+    nuke.apply_before_delete_error = apply_before_error
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert nuke.delete_calls == [target]
+    assert result["execution_status"] == "failed"
+    assert result["effect_verification"] == effect
+    assert result["readback"]["state"] == readback_state
+    assert result["mutation_may_have_completed"] is True
+    assert result["retry_safe"] is False
+    assert result["error"]["code"] == "delete_node_failed"
+
+
+def test_delete_node_rejects_throwing_entrypoint_lookup_before_mutation_start():
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = ThrowingDeleteLookupNuke([target])
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert nuke.delete_calls == []
+    assert result["execution_status"] == "rejected"
+    assert result["effect_verification"] == "ambiguous"
+    assert result["mutation_may_have_completed"] is False
+    assert result["retry_safe"] is True
+    assert result["error"]["phase"] == "precondition"
+    assert result["error"]["code"] == "delete_capability_unavailable"
+    assert result["error"]["details"]["exception_type"] == "RuntimeError"
+    assert len(result["error"]["details"]["message"]) == 1_024
+
+
+def test_delete_node_rejects_non_callable_entrypoint_before_mutation_start():
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = FakeNuke([target])
+    nuke.delete = 42
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert nuke.delete_calls == []
+    assert result["execution_status"] == "rejected"
+    assert result["effect_verification"] == "ambiguous"
+    assert result["mutation_may_have_completed"] is False
+    assert result["retry_safe"] is True
+    assert result["error"]["phase"] == "precondition"
+    assert result["error"]["code"] == "delete_capability_unavailable"
+    assert result["error"]["details"] == {"field": "delete", "observed_type": "int"}
+
+
+@pytest.mark.parametrize(
+    ("apply_before_error", "effect", "readback_state"),
+    [(True, "verified", "absent"), (False, "mismatch", "present")],
+)
+def test_delete_node_resolved_callable_exception_keeps_effect_truth(apply_before_error, effect, readback_state):
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = PropertyDeleteNuke([target], apply_before_error=apply_before_error)
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert nuke.delete_lookup_calls == 1
+    assert nuke.delete_calls == [target]
+    assert result["execution_status"] == "failed"
+    assert result["effect_verification"] == effect
+    assert result["readback"]["state"] == readback_state
+    assert result["mutation_may_have_completed"] is True
+    assert result["retry_safe"] is False
+    assert result["error"]["code"] == "delete_node_failed"
+
+
+def test_delete_node_same_path_replacement_is_not_verified_absence():
+    target = FakeNode("Comp.Target", "NoOp")
+    replacement = FakeNode("Comp.Target", "NoOp")
+    nuke = FakeNuke([target])
+    nuke.delete_replacement = replacement
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert result["execution_status"] == "failed"
+    assert result["effect_verification"] == "mismatch"
+    assert result["readback"] == {**_identity(replacement), "state": "present"}
+    assert result["error"]["code"] == "handle_identity_drift"
+
+
+def test_delete_node_normal_return_with_remaining_node_is_a_visible_mismatch():
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = FakeNuke([target])
+
+    def no_effect_delete(node):
+        nuke.delete_calls.append(node)
+
+    nuke.delete = no_effect_delete
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert result["execution_status"] == "failed"
+    assert result["effect_verification"] == "mismatch"
+    assert result["readback"] == {**_identity(target), "state": "present"}
+    assert result["error"]["code"] == "node_still_present"
+
+
+def test_delete_node_ignores_mutator_return_value_and_uses_absence_readback():
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = FakeNuke([target])
+
+    def false_return_after_effect(node):
+        nuke.delete_calls.append(node)
+        nuke._nodes.remove(node)
+        return False
+
+    nuke.delete = false_return_after_effect
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert result["execution_status"] == "completed"
+    assert result["effect_verification"] == "verified"
+    assert result["readback"]["state"] == "absent"
+    assert result["error"] is None
+
+
+def test_delete_node_readback_failure_is_ambiguous_and_not_success():
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = ReadbackFailureNuke([target], fail_on_call=4)
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert result["execution_status"] == "failed"
+    assert result["effect_verification"] == "ambiguous"
+    assert result["readback"] is None
+    assert result["after_scene_digest"] is not None
+    assert result["error"]["code"] == "readback_unavailable"
+
+
+def test_delete_node_absence_with_unavailable_after_digest_is_ambiguous():
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = ReadbackFailureNuke([target], fail_on_call=5)
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    assert result["execution_status"] == "failed"
+    assert result["effect_verification"] == "ambiguous"
+    assert result["readback"]["state"] == "absent"
+    assert result["after_scene_digest"] is None
+    assert result["error"]["code"] == "after_scene_digest_unavailable"
+
+
+def test_delete_node_bounds_private_mutation_exception_details():
+    target = FakeNode("Comp.Target", "NoOp")
+    nuke = FakeNuke([target])
+    nuke.delete_error = "private:" + "x" * 2_000
+
+    result = delete_node(
+        nuke,
+        node_path="Comp.Target",
+        expected_node_identity=_identity(target),
+        expected_scene_digest=_expected_digest(nuke),
+    )
+
+    details = result["error"]["details"]
+    assert details["exception_type"] == "RuntimeError"
+    assert len(details["message"]) == 1_024
+    assert "<" not in details["message"]
 
 
 def test_create_node_accepts_arbitrary_class_and_reads_back_exact_created_identity():

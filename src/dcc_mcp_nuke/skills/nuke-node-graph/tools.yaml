@@ -319,6 +319,103 @@ tools:
     affinity: main
     timeout_hint_secs: 15
     source_file: scripts/create_node.py
+  - name: delete_node
+    description: Delete one exact non-Root Nuke node only when its current identity and available scene digest match.
+    input_schema:
+      type: object
+      required: [node_path, expected_node_identity, expected_scene_digest]
+      additionalProperties: false
+      properties:
+        node_path: {type: string, minLength: 1, not: {const: Root}, description: Exact full recursive node path.}
+        expected_node_identity:
+          type: object
+          required: [name, full_name, class]
+          additionalProperties: false
+          properties:
+            name: {type: string, minLength: 1}
+            full_name: {type: string, minLength: 1}
+            class: {type: string, minLength: 1}
+        expected_scene_digest:
+          type: object
+          required: [version, algorithm, value, state, omissions]
+          additionalProperties: false
+          properties:
+            version: {const: nuke-scene-v1}
+            algorithm: {const: sha256}
+            value: {type: string, pattern: "^[0-9a-f]{64}$"}
+            state: {const: available}
+            omissions: {type: array, maxItems: 0}
+    output_schema:
+      $ref: "#/$defs/skill_response"
+      $defs:
+        skill_response:
+          type: object
+          required: [success, message, prompt, error, context]
+          additionalProperties: false
+          properties:
+            success: {type: boolean}
+            message: {type: string}
+            prompt: {type: [string, "null"]}
+            error: {type: [string, "null"]}
+            context: {$ref: "#/$defs/mutation_context"}
+        digest:
+          type: object
+          required: [version, algorithm, value, state, omissions]
+          additionalProperties: false
+          properties:
+            version: {const: nuke-scene-v1}
+            algorithm: {const: sha256}
+            value: {type: string}
+            state: {type: string, enum: [available, partial]}
+            omissions: {type: array, items: {type: object, additionalProperties: true}}
+        present_readback:
+          type: object
+          required: [name, full_name, class, state]
+          additionalProperties: false
+          properties:
+            name: {type: string}
+            full_name: {type: string}
+            class: {type: string}
+            state: {const: present}
+        absent_readback:
+          type: object
+          required: [node_path, state]
+          additionalProperties: false
+          properties:
+            node_path: {type: string}
+            state: {const: absent}
+        mutation_error:
+          type: object
+          required: [phase, code, details]
+          additionalProperties: false
+          properties:
+            phase: {type: string, enum: [precondition, mutation, verification]}
+            code: {type: string}
+            details: {type: object, additionalProperties: true}
+        mutation_context:
+          type: object
+          required: [execution_status, effect_verification, before_scene_digest, after_scene_digest, readback, mutation_may_have_completed, retry_safe, error]
+          additionalProperties: false
+          properties:
+            execution_status: {type: string, enum: [rejected, completed, failed]}
+            effect_verification: {type: string, enum: [verified, mismatch, ambiguous]}
+            before_scene_digest:
+              oneOf: [{$ref: "#/$defs/digest"}, {type: "null"}]
+            after_scene_digest:
+              oneOf: [{$ref: "#/$defs/digest"}, {type: "null"}]
+            readback:
+              oneOf: [{$ref: "#/$defs/present_readback"}, {$ref: "#/$defs/absent_readback"}, {type: "null"}]
+            mutation_may_have_completed: {type: boolean}
+            retry_safe: {type: boolean}
+            error:
+              oneOf: [{$ref: "#/$defs/mutation_error"}, {type: "null"}]
+    read_only: false
+    destructive: true
+    idempotent: false
+    execution: sync
+    affinity: main
+    timeout_hint_secs: 15
+    source_file: scripts/delete_node.py
   - name: connect_input
     description: Connect or disconnect one host-capable nonnegative input slot between exact Nuke paths and verify it.
     input_schema:

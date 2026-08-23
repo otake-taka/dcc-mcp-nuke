@@ -344,6 +344,148 @@ def create_node(
     )
 
 
+def delete_node(
+    nuke: Any,
+    *,
+    node_path: str,
+    expected_node_identity: Mapping[str, Any],
+    expected_scene_digest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Delete one exact current Nuke node and verify that exact path is absent."""
+    if not _valid_expected_digest(expected_scene_digest):
+        return _reject("invalid_expected_scene_digest")
+    if type(node_path) is not str or not node_path:
+        return _reject("invalid_node_path")
+    if node_path == "Root":
+        return _reject("root_delete_forbidden")
+    if (
+        not isinstance(expected_node_identity, Mapping)
+        or set(expected_node_identity) != {"name", "full_name", "class"}
+        or any(
+            type(expected_node_identity[field]) is not str or not expected_node_identity[field]
+            for field in expected_node_identity
+        )
+    ):
+        return _reject("invalid_expected_node_identity")
+    if expected_node_identity["full_name"] != node_path:
+        return _reject("expected_node_path_mismatch")
+
+    try:
+        before = scene_digest(nuke)
+    except ObservationError as exc:
+        return _reject("scene_digest_unavailable", **_observation_details(exc))
+    except Exception as exc:
+        return _reject("scene_digest_unavailable", **_exception_details(exc))
+    if before["state"] != "available" or before["omissions"]:
+        return _reject("current_scene_digest_partial", before=before, omissions=before["omissions"])
+    if before != expected_scene_digest:
+        return _reject("stale_scene_digest", before=before)
+
+    try:
+        current_identity, current_node = probe_node_exact(nuke, node_path)
+    except ObservationError as exc:
+        return _reject(exc.code, before=before, **_observation_details(exc))
+    except Exception as exc:
+        return _reject("node_resolution_failed", before=before, **_exception_details(exc))
+    if not _typed_equal(current_identity, dict(expected_node_identity)):
+        return _result(
+            execution_status="rejected",
+            effect_verification="ambiguous",
+            before_scene_digest=before,
+            readback={**current_identity, "state": "present"},
+            mutation_may_have_completed=False,
+            retry_safe=True,
+            error=_error("precondition", "stale_node_identity"),
+        )
+
+    try:
+        delete_callable = nuke.delete
+    except Exception as exc:
+        return _reject(
+            "delete_capability_unavailable",
+            before=before,
+            field="delete",
+            **_exception_details(exc),
+        )
+    if not callable(delete_callable):
+        return _reject(
+            "delete_capability_unavailable",
+            before=before,
+            field="delete",
+            observed_type=type(delete_callable).__name__,
+        )
+
+    mutation_error = None
+    mutation_started = False
+    try:
+        mutation_started = True
+        delete_callable(current_node)
+    except Exception as exc:
+        mutation_error = _error("mutation", "delete_node_failed", **_exception_details(exc))
+
+    readback = None
+    verification_errors = []
+    path_absent = False
+    try:
+        remaining_identity, remaining_node = probe_node_exact(nuke, node_path)
+        same_handle = _same_node_handle(current_node, remaining_node)
+        readback = {**remaining_identity, "state": "present"}
+        verification_errors.append(
+            {
+                "probe": "readback",
+                "code": "node_still_present" if same_handle else "handle_identity_drift",
+                "message": (
+                    "the exact node remains after deletion"
+                    if same_handle
+                    else "the exact path now resolves to a different node handle"
+                ),
+            }
+        )
+    except ObservationError as exc:
+        if exc.code == "node_not_found":
+            path_absent = True
+            readback = {"node_path": node_path, "state": "absent"}
+        else:
+            verification_errors.append({"probe": "readback", **_observation_details(exc)})
+    except Exception as exc:
+        verification_errors.append({"probe": "readback", **_exception_details(exc)})
+
+    after = None
+    try:
+        after = scene_digest(nuke)
+        if after["state"] != "available" or after["omissions"]:
+            verification_errors.append(
+                {
+                    "probe": "scene_digest",
+                    "code": "after_scene_digest_partial",
+                    "omissions": after["omissions"],
+                }
+            )
+    except ObservationError as exc:
+        verification_errors.append({"probe": "scene_digest", **_observation_details(exc)})
+    except Exception as exc:
+        verification_errors.append({"probe": "scene_digest", **_exception_details(exc)})
+
+    if path_absent:
+        effect = "ambiguous" if verification_errors else "verified"
+    elif readback is not None:
+        effect = "mismatch"
+    else:
+        effect = "ambiguous"
+
+    error = _combine_mutation_and_verification_errors(mutation_error, verification_errors)
+    return _result(
+        execution_status="failed" if error is not None else "completed",
+        effect_verification=effect,
+        before_scene_digest=before,
+        after_scene_digest=after,
+        readback=readback,
+        mutation_may_have_completed=mutation_started,
+        retry_safe=not mutation_started,
+        error=error,
+    )
+
+
 def connect_input(
     nuke: Any,
     *,
@@ -515,9 +657,12 @@ def _combine_mutation_and_verification_errors(
         error["details"]["verification_errors"] = verification_errors
     elif error is None and verification_errors:
         identity_drift = any(item.get("code") == "handle_identity_drift" for item in verification_errors)
+        node_still_present = any(item.get("code") == "node_still_present" for item in verification_errors)
         failed_probes = {item["probe"] for item in verification_errors}
         if identity_drift:
             code = "handle_identity_drift"
+        elif node_still_present:
+            code = "node_still_present"
         elif failed_probes == {"readback"}:
             code = "readback_unavailable"
         elif failed_probes == {"scene_digest"}:

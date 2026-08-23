@@ -230,6 +230,48 @@ def test_connect_input_adapter_reports_connected_success_for_non_null_source(mon
     assert result["message"] == "Connected and verified Nuke input"
 
 
+def test_delete_node_adapter_passes_exact_identity_and_returns_only_verified_success(monkeypatch):
+    module = _load_adapter("nuke-node-graph/scripts/delete_node.py")
+    fake_nuke = ModuleType("nuke")
+    monkeypatch.setitem(sys.modules, "nuke", fake_nuke)
+    payload = _mutation_result()
+    module.delete_node = MagicMock(return_value=payload)
+    identity = {"name": "Beauty", "full_name": "Comp.Beauty", "class": "VendorNode"}
+    digest = {
+        "version": "nuke-scene-v1",
+        "algorithm": "sha256",
+        "value": "a" * 64,
+        "state": "available",
+        "omissions": [],
+    }
+
+    result = module.main.__wrapped__("Comp.Beauty", identity, digest, ignored="metadata")
+
+    module.delete_node.assert_called_once_with(
+        fake_nuke,
+        node_path="Comp.Beauty",
+        expected_node_identity=identity,
+        expected_scene_digest=digest,
+    )
+    assert result["success"] is True
+    assert result["context"] == payload
+    assert "metadata" not in str(result)
+
+
+@pytest.mark.parametrize(("status", "effect"), [("completed", "mismatch"), ("failed", "verified")])
+def test_delete_node_adapter_never_outer_success_without_completed_verified(monkeypatch, status, effect):
+    module = _load_adapter("nuke-node-graph/scripts/delete_node.py")
+    fake_nuke = ModuleType("nuke")
+    monkeypatch.setitem(sys.modules, "nuke", fake_nuke)
+    payload = _mutation_result(status, effect, {"phase": "mutation", "code": "probe", "details": {}})
+    module.delete_node = MagicMock(return_value=payload)
+
+    result = module.main.__wrapped__("Node", {}, {})
+
+    assert result["success"] is False
+    assert result["context"] == payload
+
+
 @pytest.mark.parametrize("adapter", ["create_node", "connect_input"])
 @pytest.mark.parametrize(("status", "effect"), [("completed", "mismatch"), ("failed", "verified")])
 def test_graph_mutation_adapters_never_outer_success_non_verified_outcomes(monkeypatch, adapter, status, effect):

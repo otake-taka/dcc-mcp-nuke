@@ -159,3 +159,30 @@ def test_create_and_connect_have_strict_typed_main_thread_contracts():
         assert declaration["idempotent"] is False
         assert declaration["execution"] == "sync"
         assert declaration["affinity"] == "main"
+
+
+def test_delete_node_has_exact_identity_gate_and_destructive_main_thread_contract():
+    tools_file = SKILLS / "nuke-node-graph" / "tools.yaml"
+    declarations = {tool["name"]: tool for tool in yaml.safe_load(tools_file.read_text(encoding="utf-8"))["tools"]}
+    declaration = declarations["delete_node"]
+
+    assert declaration["input_schema"]["required"] == [
+        "node_path",
+        "expected_node_identity",
+        "expected_scene_digest",
+    ]
+    assert declaration["input_schema"]["additionalProperties"] is False
+    identity = declaration["input_schema"]["properties"]["expected_node_identity"]
+    assert identity["required"] == ["name", "full_name", "class"]
+    assert identity["additionalProperties"] is False
+    assert declaration["read_only"] is False
+    assert declaration["destructive"] is True
+    assert declaration["idempotent"] is False
+    assert declaration["execution"] == "sync"
+    assert declaration["affinity"] == "main"
+    assert declaration["source_file"] == "scripts/delete_node.py"
+
+    skill = (SKILLS / "nuke-node-graph" / "SKILL.md").read_text(encoding="utf-8")
+    assert "expected node identity" in skill
+    assert "Root deletion is outside this slice" in skill
+    assert "same path" in skill

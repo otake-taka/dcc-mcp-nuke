@@ -61,6 +61,15 @@ then reads the actual current `destination.input(index)` relation back and
 correlates all involved handles. It never resolves duplicate local names or
 depends on the current Group.
 
+Use `nuke_node_graph__delete_node` with an exact arbitrary recursive node path,
+the complete available scene digest, and the exact expected node identity from
+the caller's immediately preceding readback. The expected node identity is a
+material delete gate: `name`, `full_name`, and `class` must all match the exact
+current node before the single `nuke.delete` call. Root deletion is outside this slice.
+The tool verifies exact-path absence after the call and does not treat a
+different node handle appearing at the same path as verified deletion. It does
+not use the return value of `nuke.delete` as readback.
+
 All mutation tools require the complete available `nuke-scene-v1` digest before
 resolution and mutation. A mutation exception still triggers bounded readback
 and after-digest probes; `mutation_may_have_completed` remains visible. Only
