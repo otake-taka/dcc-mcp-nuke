@@ -1,0 +1,38 @@
+tools:
+  - name: execute_python
+    description: Execute trusted arbitrary Python with actual Nuke process authority; this is not a sandbox and is disabled by default.
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: [purpose]
+      properties:
+        purpose: {type: string, minLength: 1, description: Human-readable reason for this trusted execution.}
+        code: {type: string, minLength: 1, description: Inline trusted Python source.}
+        file_path: {type: string, minLength: 1, description: Absolute .py path below a provider-approved root.}
+        sha256: {type: string, pattern: "^[0-9a-fA-F]{64}$", description: Required digest for file_path bytes.}
+        verification:
+          type: object
+          additionalProperties: false
+          required: [expected]
+          properties:
+            code: {type: string, minLength: 1, description: Inline readback probe source.}
+            file_path: {type: string, minLength: 1, description: Absolute .py readback probe path below a provider-approved root.}
+            sha256: {type: string, pattern: "^[0-9a-fA-F]{64}$", description: Required digest for a file-backed probe.}
+            expected: {description: JSON value expected from the probe's result global.}
+          oneOf:
+            - required: [code]
+              not: {anyOf: [{required: [file_path]}, {required: [sha256]}]}
+            - required: [file_path, sha256]
+              not: {required: [code]}
+      oneOf:
+        - required: [code]
+          not: {anyOf: [{required: [file_path]}, {required: [sha256]}]}
+        - required: [file_path, sha256]
+          not: {required: [code]}
+    read_only: false
+    destructive: true
+    idempotent: false
+    execution: sync
+    affinity: main
+    timeout_hint_secs: 60
+    source_file: scripts/execute_python.py
