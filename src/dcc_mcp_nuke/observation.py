@@ -237,6 +237,35 @@ def _resolve_node(nodes: Sequence[Any], requested_name: str) -> Any:
     raise ObservationError("node_not_found", "node was not found", node=requested_name)
 
 
+def _resolve_exact_node(nodes: Sequence[Any], requested_path: str) -> Any:
+    exact = [node for node in nodes if _full_name(node) == requested_path]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise ObservationError(
+            "ambiguous_node",
+            "node full name is not unique",
+            matches=sorted(_full_name(node) for node in exact),
+        )
+    raise ObservationError("node_not_found", "node was not found", node=requested_path)
+
+
+def _resolve_knob(
+    nuke: Any,
+    node_name: str,
+    knob_name: str,
+    *,
+    bound: int,
+    exact_path: bool,
+) -> Tuple[Any, Any]:
+    nodes = _bounded_nodes(nuke, _root(nuke), bound)
+    node = _resolve_exact_node(nodes, node_name) if exact_path else _resolve_node(nodes, node_name)
+    knobs, knobs_available = _optional_call(node, "knobs")
+    if not knobs_available or not isinstance(knobs, Mapping) or knob_name not in knobs:
+        raise ObservationError("knob_not_found", "knob was not found", node=_full_name(node), knob=knob_name)
+    return node, knobs[knob_name]
+
+
 def _optional_call(target: Any, method_name: str, *args: Any) -> Tuple[Any, bool]:
     method = getattr(target, method_name, None)
     if not callable(method):
@@ -572,19 +601,16 @@ def _boolean_state(knob: Any, method_name: str, *, default: Optional[bool] = Non
     return bool(value), True
 
 
-def get_knob(nuke: Any, node_name: str, knob_name: str, *, bound: int = DEFAULT_NODE_BOUND) -> KnobObservation:
+def get_knob(
+    nuke: Any,
+    node_name: str,
+    knob_name: str,
+    *,
+    bound: int = DEFAULT_NODE_BOUND,
+    exact_path: bool = False,
+) -> KnobObservation:
     """Read one knob without evaluating arbitrary representations."""
-    nodes = _bounded_nodes(nuke, _root(nuke), bound)
-    node = _resolve_node(nodes, node_name)
-    knobs, knobs_available = _optional_call(node, "knobs")
-    if not knobs_available or not isinstance(knobs, Mapping) or knob_name not in knobs:
-        raise ObservationError(
-            "knob_not_found",
-            "knob was not found",
-            node=_full_name(node),
-            knob=knob_name,
-        )
-    knob = knobs[knob_name]
+    node, knob = _resolve_knob(nuke, node_name, knob_name, bound=bound, exact_path=exact_path)
     raw_value, value_available = _optional_call(knob, "value")
     safe = (
         _safe_value(raw_value)
@@ -680,6 +706,23 @@ def get_knob(nuke: Any, node_name: str, knob_name: str, *, bound: int = DEFAULT_
         "enum": enum_values,
         "missing_fields": sorted(set(missing_fields)),
     }
+
+
+def resolve_exact_knob(
+    nuke: Any, node_path: str, knob_name: str, *, bound: int = DEFAULT_NODE_BOUND
+) -> Tuple[Any, Any]:
+    """Resolve one raw knob by exact recursive node path for a Nuke-owned operation."""
+    return _resolve_knob(nuke, node_path, knob_name, bound=bound, exact_path=True)
+
+
+def get_knob_exact(nuke: Any, node_path: str, knob_name: str, *, bound: int = DEFAULT_NODE_BOUND) -> KnobObservation:
+    """Read one knob using exact recursive node-path resolution only."""
+    return get_knob(nuke, node_path, knob_name, bound=bound, exact_path=True)
+
+
+def scene_digest(nuke: Any, *, bound: int = DEFAULT_NODE_BOUND) -> Digest:
+    """Compute the current persistent Nuke scene digest."""
+    return _snapshot(nuke, bound)["scene_digest"]
 
 
 def inspect_script(nuke: Any, *, bound: int = DEFAULT_NODE_BOUND) -> ScriptObservation:

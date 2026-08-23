@@ -6,6 +6,8 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock
 
+import pytest
+
 from dcc_mcp_nuke.observation import ObservationError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,3 +86,77 @@ def test_get_knob_adapter_preserves_structured_resolution_failure(monkeypatch):
         "code": "ambiguous_node",
         "matches": ["Left.Grade1", "Right.Grade1"],
     }
+
+
+def _mutation_result(status="completed", effect="verified", error=None):
+    return {
+        "execution_status": status,
+        "effect_verification": effect,
+        "before_scene_digest": None,
+        "after_scene_digest": None,
+        "readback": None,
+        "mutation_may_have_completed": status != "rejected",
+        "retry_safe": status == "rejected",
+        "error": error,
+    }
+
+
+def test_set_knob_adapter_returns_outer_success_only_for_completed_verified(monkeypatch):
+    module = _load_adapter("nuke-node-graph/scripts/set_knob.py")
+    fake_nuke = ModuleType("nuke")
+    monkeypatch.setitem(sys.modules, "nuke", fake_nuke)
+    payload = _mutation_result()
+    module.set_knob = MagicMock(return_value=payload)
+    expected_digest = {
+        "version": "nuke-scene-v1",
+        "algorithm": "sha256",
+        "value": "a" * 64,
+        "state": "available",
+        "omissions": [],
+    }
+
+    result = module.main.__wrapped__(
+        "Group.Grade1",
+        "gain",
+        2.0,
+        expected_digest,
+        component_index=1,
+        request_id="caller metadata",
+    )
+
+    module.set_knob.assert_called_once_with(
+        fake_nuke,
+        node_path="Group.Grade1",
+        knob_name="gain",
+        value=2.0,
+        expected_scene_digest=expected_digest,
+        component_index=1,
+    )
+    assert result["success"] is True
+    assert result["context"] == payload
+    assert "caller metadata" not in str(result)
+
+
+@pytest.mark.parametrize(
+    ("status", "effect"),
+    [
+        ("rejected", "ambiguous"),
+        ("completed", "mismatch"),
+        ("completed", "ambiguous"),
+        ("failed", "verified"),
+        ("failed", "mismatch"),
+        ("failed", "ambiguous"),
+    ],
+)
+def test_set_knob_adapter_preserves_non_verified_outcomes_as_outer_error(monkeypatch, status, effect):
+    module = _load_adapter("nuke-node-graph/scripts/set_knob.py")
+    fake_nuke = ModuleType("nuke")
+    monkeypatch.setitem(sys.modules, "nuke", fake_nuke)
+    error = {"phase": "mutation", "code": "probe", "details": {}}
+    payload = _mutation_result(status, effect, error)
+    module.set_knob = MagicMock(return_value=payload)
+
+    result = module.main.__wrapped__("Node", "gain", 2.0, {})
+
+    assert result["success"] is False
+    assert result["context"] == payload
