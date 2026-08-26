@@ -183,6 +183,7 @@ def test_install_runbook_covers_lifecycle_platforms_and_nuke_preflight() -> None
     for verb in ("install", "status", "verify", "upgrade", "uninstall"):
         assert f"dcc-mcp-nuke {verb}" in runbook
     assert "NUKE_PATH" in runbook
+    assert "never used as the writable\nprofile" in runbook
     assert "Nuke 14" in runbook and "Python 3.9" in runbook
     assert "Nuke 16" in runbook and "Python 3.11" in runbook
     assert "bootstrap" in runbook.lower()
@@ -301,6 +302,48 @@ def test_preflight_rejects_python_that_does_not_match_nukes_embedded_runtime(
     assert failed["verify"]["failure_stage"] == "python_compatibility"
     assert f"requires Python {mismatched_python}" in failed["verify"]["failure_reason"]
     assert not profile.exists()
+
+
+def test_install_plan_does_not_treat_nuke_path_as_the_writable_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    host_dir = tmp_path / "Nuke16.0v9"
+    (host_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}").mkdir(parents=True)
+    host = host_dir / ("Nuke16.0.exe" if os.name == "nt" else "Nuke16.0")
+    host.write_text("synthetic host", encoding="utf-8")
+    user_home = tmp_path / "user-home"
+    shared_plugin_path = tmp_path / "studio-shared-nuke-path"
+    shared_plugin_path.mkdir()
+    sentinel = shared_plugin_path / "studio-init.py"
+    sentinel.write_text("do not modify", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("USERPROFILE", str(user_home))
+    monkeypatch.setenv("NUKE_PATH", str(shared_plugin_path))
+    monkeypatch.delenv("DCC_MCP_NUKE_PROFILE", raising=False)
+
+    from dcc_mcp_nuke import _installer
+    from dcc_mcp_nuke.install_cli import main
+
+    monkeypatch.setattr(
+        _installer,
+        "_query_python",
+        lambda _path: {
+            "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.0",
+            "python_root": str(tmp_path / "site-packages"),
+            "core_version": "0.20.19",
+        },
+    )
+
+    assert main(["install", "--json", "--dcc-path", str(host), "--python", sys.executable]) == 0
+    result = json.loads(capsys.readouterr().out)
+
+    assert result["plan"]["profile_path"] == str(user_home / ".nuke")
+    assert result["plan"]["profile_source"] == "default_user_profile"
+    assert sentinel.read_text(encoding="utf-8") == "do not modify"
+    assert not (shared_plugin_path / "dcc-mcp-nuke").exists()
+    assert not user_home.exists()
 
 
 def test_selected_python_symlink_is_preserved_in_the_install_plan(
