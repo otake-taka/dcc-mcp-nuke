@@ -578,7 +578,10 @@ def _safe_probe(mcp_url: str, timeout: float) -> dict[str, Any]:
             response_body = _read_readiness_response(response)
             status_code = int(getattr(response, "status", 200))
     except urllib.error.HTTPError as error:
-        response_body = _read_readiness_response(error)
+        try:
+            response_body = _read_readiness_response(error)
+        except OSError:
+            response_body = b""
         if response_body is None:
             return _readiness_bad_response("Nuke readiness probe exceeded the bounded response size.")
         error_response = _readiness_error_body(error, response_body, request_id)

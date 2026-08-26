@@ -631,6 +631,36 @@ def test_readiness_probe_discards_uncorrelated_http_error_body(
     assert "response" not in result
 
 
+def test_readiness_probe_preserves_http_status_when_error_body_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dcc_mcp_nuke import _installer
+
+    class ResetResponse(_ReadinessResponse):
+        def read(self, limit: int) -> bytes:
+            raise ConnectionResetError("connection reset by peer")
+
+    def open_error(request, *, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            503,
+            "Service Unavailable",
+            {"Content-Type": "application/json"},
+            ResetResponse(b""),
+        )
+
+    _set_readiness_opener(monkeypatch, _installer, open_error)
+
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
+
+    assert result == {
+        "success": False,
+        "status": "probe_http_error",
+        "message": "Nuke readiness probe returned an HTTP error.",
+        "http_status": 503,
+    }
+
+
 def test_readiness_probe_bypasses_environment_proxies_for_loopback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -641,10 +671,12 @@ def test_readiness_probe_bypasses_environment_proxies_for_loopback(
     class ProxyHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             proxy_requests.append(self.path)
+            body = b'{"kind":"proxy-used"}'
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(b'{"kind":"proxy-used"}')
+            self.wfile.write(body)
 
         def log_message(self, _format: str, *_args) -> None:
             pass
@@ -658,10 +690,12 @@ def test_readiness_probe_bypasses_environment_proxies_for_loopback(
     class TargetHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             target_requests.append(self.path)
+            body = _ready_response(self.headers["X-Request-ID"])
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(_ready_response(self.headers["X-Request-ID"]))
+            self.wfile.write(body)
 
         def log_message(self, _format: str, *_args) -> None:
             pass
@@ -713,6 +747,7 @@ def test_readiness_probe_does_not_follow_a_redirect_to_another_origin() -> None:
         def do_POST(self) -> None:
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{target.server_port}/redirected")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, _format: str, *_args) -> None:
