@@ -220,7 +220,7 @@ def _python_candidates(host: Path) -> Sequence[Path]:
         Path("python.app/Contents/MacOS/python"),
     )
     found = {root / item for root in roots for item in relative if (root / item).is_file()}
-    return tuple(sorted((path.resolve() for path in found), key=str))
+    return tuple(sorted((path.absolute() for path in found), key=str))
 
 
 def _detect_embedded_python_version(host: Path) -> str:
@@ -252,7 +252,7 @@ def _resolve_python(
     selected = python_path or environ.get(_PYTHON_ENV)
     if selected:
         source = "--python" if python_path else _PYTHON_ENV
-        path = Path(selected).expanduser().resolve()
+        path = Path(selected).expanduser().absolute()
         if not path.is_file():
             raise LifecycleFailure("python", f"Target interpreter does not exist: {path}")
         return path, source

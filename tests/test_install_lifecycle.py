@@ -47,7 +47,7 @@ def test_install_defaults_to_a_non_mutating_agent_plan(tmp_path: Path) -> None:
     assert result["status"] == "planned"
     assert result["dcc_type"] == "nuke"
     assert result["plan"]["host_version"] == "16.0v9"
-    assert Path(result["plan"]["python"]["executable"]).resolve() == Path(sys.executable).resolve()
+    assert Path(result["plan"]["python"]["executable"]) == Path(sys.executable).absolute()
     assert result["next_steps"] == [
         {
             "id": "execute",
@@ -60,7 +60,7 @@ def test_install_defaults_to_a_non_mutating_agent_plan(tmp_path: Path) -> None:
                 "--dcc-path",
                 str(host.resolve()),
                 "--python",
-                str(Path(sys.executable).resolve()),
+                str(Path(sys.executable).absolute()),
             ],
             "why": "Planning does not modify Nuke or the install receipt.",
         }
@@ -301,6 +301,60 @@ def test_preflight_rejects_python_that_does_not_match_nukes_embedded_runtime(
     assert failed["verify"]["failure_stage"] == "python_compatibility"
     assert f"requires Python {mismatched_python}" in failed["verify"]["failure_reason"]
     assert not profile.exists()
+
+
+def test_selected_python_symlink_is_preserved_in_the_install_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host_dir = tmp_path / "Nuke16.0v9"
+    (host_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}").mkdir(parents=True)
+    host = host_dir / ("Nuke16.0.exe" if os.name == "nt" else "Nuke16.0")
+    host.write_text("synthetic host", encoding="utf-8")
+    selected_python = tmp_path / "venv" / ("python.exe" if os.name == "nt" else "python")
+    selected_python.parent.mkdir()
+    try:
+        selected_python.symlink_to(Path(sys.executable))
+    except OSError as exc:
+        pytest.skip(f"The test platform cannot create interpreter symlinks: {exc}")
+
+    from dcc_mcp_nuke import _installer
+    from dcc_mcp_nuke.install_cli import main
+
+    queried: list[Path] = []
+
+    def query_selected_python(path: Path) -> dict[str, str]:
+        queried.append(path)
+        return {
+            "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.0",
+            "python_root": str(tmp_path / "site-packages"),
+            "core_version": "0.20.19",
+        }
+
+    monkeypatch.setattr(_installer, "_query_python", query_selected_python)
+
+    assert _installer._resolve_python(str(selected_python), host, {}) == (selected_python.absolute(), "--python")
+    assert main(["install", "--json", "--dcc-path", str(host), "--python", str(selected_python)]) == 0
+    result = json.loads(capsys.readouterr().out)
+
+    assert result["plan"]["python"]["executable"] == str(selected_python.absolute())
+    assert result["next_steps"][0]["command"][-1] == str(selected_python.absolute())
+    assert queried == [selected_python.absolute()]
+
+
+def test_discovered_python_candidate_preserves_its_symlink_path(tmp_path: Path) -> None:
+    from dcc_mcp_nuke._installer import _python_candidates
+
+    host_dir = tmp_path / "Nuke16.0v9"
+    host_dir.mkdir()
+    host = host_dir / ("Nuke16.0.exe" if os.name == "nt" else "Nuke16.0")
+    host.write_text("synthetic host", encoding="utf-8")
+    selected_python = host_dir / ("python.exe" if os.name == "nt" else "python")
+    try:
+        selected_python.symlink_to(Path(sys.executable))
+    except OSError as exc:
+        pytest.skip(f"The test platform cannot create interpreter symlinks: {exc}")
+
+    assert _python_candidates(host) == (selected_python.absolute(),)
 
 
 def test_readiness_probe_rejects_non_loopback_registry_urls(
