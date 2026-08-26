@@ -31,6 +31,7 @@ class NukeMcpServer(DccServerBase):
             port=port,
             server_name=SERVER_NAME,
             server_version=__version__,
+            adapter_version=__version__,
             execution_bridge=execution_bridge,
         )
         try:
