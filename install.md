@@ -37,8 +37,9 @@ Nuke installation. Do not fall back to whichever `python` happens to be on
 | Nuke 17.x | Python 3.13 | 0.13.2+ | 0.20.8+ | Windows/macOS/Linux |
 
 The installer checks the selected Nuke version, target interpreter, adapter
-version, Core floor, `NUKE_PATH`, profile, existing receipt, and partial state
-before writing anything. A Python major/minor mismatch fails closed.
+version, Core floor, profile, existing receipt, and partial state, and records
+`NUKE_PATH` for diagnostics before writing anything. A Python major/minor
+mismatch fails closed.
 
 ## Agent quick path
 
@@ -67,10 +68,10 @@ shared `init.py`. It preserves all user-owned content; it never replaces the
 shared file wholesale. The managed block calls `nuke.pluginAddPath()` so Nuke
 loads the adapter's own `init.py` and `menu.py`.
 
-If `NUKE_PATH` is unset, the selected profile is the user's `.nuke` directory.
-If `NUKE_PATH` is set, its first entry is used and recorded. Set
-`DCC_MCP_NUKE_PROFILE` when an operator deliberately needs another exact
-profile. Use `--dry-run --json` to inspect the resolved path before execution.
+`NUKE_PATH` remains a plug-in search path and is never used as the writable
+profile. The selected profile is the user's `.nuke` directory unless an
+operator sets `DCC_MCP_NUKE_PROFILE` to another exact profile. Use
+`--dry-run --json` to inspect the resolved path before execution.
 
 Every mutation stages the complete plug-in directory, preserves the previous
 payload and receipt until commit, and rolls back both the plug-in and shared

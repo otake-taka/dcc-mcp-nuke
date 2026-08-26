@@ -271,11 +271,6 @@ def _profile_path(environ: Mapping[str, str]) -> tuple[Path, str]:
     explicit = environ.get(_PROFILE_ENV, "").strip()
     if explicit:
         return Path(explicit).expanduser().resolve(), _PROFILE_ENV
-    nuke_path = environ.get("NUKE_PATH", "").strip()
-    if nuke_path:
-        entries = [item.strip() for item in nuke_path.split(os.pathsep) if item.strip()]
-        if entries:
-            return Path(entries[0]).expanduser().resolve(), "NUKE_PATH[0]"
     return (Path.home() / ".nuke").resolve(), "default_user_profile"
 
 
