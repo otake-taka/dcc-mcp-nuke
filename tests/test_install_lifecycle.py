@@ -5,7 +5,11 @@ import os
 import runpy
 import subprocess
 import sys
+import threading
 import types
+import urllib.error
+import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -400,15 +404,49 @@ def test_discovered_python_candidate_preserves_its_symlink_path(tmp_path: Path) 
     assert _python_candidates(host) == (selected_python.absolute(),)
 
 
-def test_readiness_probe_rejects_non_loopback_registry_urls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+class _ReadinessResponse:
+    def __init__(self, body: bytes, content_type: str = "application/json", status: int = 200) -> None:
+        self.body = body
+        self.headers = {"Content-Type": content_type}
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, limit: int) -> bytes:
+        return self.body[:limit]
+
+    def close(self) -> None:
+        pass
+
+
+def _ready_response(request_id: str) -> bytes:
+    return json.dumps(
+        {
+            "request_id": request_id,
+            "output": {"ready": True, "dcc": "nuke", "host_version": "16.0v9", "gui": True},
+        }
+    ).encode("utf-8")
+
+
+def _set_readiness_opener(monkeypatch: pytest.MonkeyPatch, installer, open_request) -> None:
+    monkeypatch.setattr(
+        installer.urllib.request,
+        "build_opener",
+        lambda *_handlers: types.SimpleNamespace(open=open_request),
+    )
+
+
+def test_readiness_probe_rejects_non_loopback_registry_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     from dcc_mcp_nuke import _installer
 
     monkeypatch.setattr(
-        _installer,
-        "probe_sidecar_tool",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unsafe transport attempted")),
+        _installer.urllib.request,
+        "build_opener",
+        lambda *_handlers: (_ for _ in ()).throw(AssertionError("unsafe transport attempted")),
     )
 
     result = _installer._safe_probe("https://example.com/mcp", 0.1)
@@ -417,43 +455,379 @@ def test_readiness_probe_rejects_non_loopback_registry_urls(
     assert result["status"] == "probe_unsafe_url"
 
 
-def test_readiness_probe_retries_core_406_with_streamable_http_accept(
+def test_readiness_probe_posts_one_correlated_rest_call_to_the_mcp_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dcc_mcp_nuke import _installer
+
+    requests = []
+    request_ids = []
+
+    def open_rest(request, *, timeout):
+        requests.append(request)
+        assert timeout == 0.5
+        assert request.full_url == "http://127.0.0.1:17777/v1/dcc/nuke/call"
+        assert request.get_method() == "POST"
+        assert request.headers["Content-type"] == "application/json"
+        assert request.headers["Accept"] == "application/json"
+        request_id = request.headers["X-request-id"]
+        assert request_id.strip()
+        suffix = request_id.removeprefix("nuke-install-readiness-")
+        assert uuid.UUID(suffix).hex == suffix
+        request_ids.append(request_id)
+        payload = json.loads(request.data)
+        assert payload == {"backend_tool": "nuke_diagnostics__ping", "arguments": {}}
+        return _ReadinessResponse(_ready_response(request_id))
+
+    _set_readiness_opener(monkeypatch, _installer, open_rest)
+
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp?ignored=yes", 0.5)
+
+    assert result["success"] is True
+    assert result["status"] == "probe_ok"
+    assert len(requests) == 1
+    assert result["result"]["request_id"] == request_ids[0]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"ready": False, "dcc": "nuke", "host_version": "16.0v9", "gui": True},
+        {"dcc": "nuke", "host_version": "16.0v9", "gui": True},
+        {"ready": True, "dcc": "maya", "host_version": "16.0v9", "gui": True},
+        {"ready": True, "dcc": "nuke", "gui": True},
+        {"ready": True, "dcc": "nuke", "host_version": 16, "gui": True},
+        {"ready": True, "dcc": "nuke", "host_version": "16.0v9"},
+        {"ready": True, "dcc": "nuke", "host_version": "16.0v9", "gui": 1},
+    ],
+    ids=[
+        "ready-false",
+        "ready-missing",
+        "wrong-dcc",
+        "host-version-missing",
+        "host-version-not-string",
+        "gui-missing",
+        "gui-not-boolean",
+    ],
+)
+def test_readiness_probe_requires_true_nuke_output(monkeypatch: pytest.MonkeyPatch, output: dict[str, object]) -> None:
+    from dcc_mcp_nuke import _installer
+
+    def open_rest(request, *, timeout):
+        request_id = request.headers["X-request-id"]
+        return _ReadinessResponse(json.dumps({"request_id": request_id, "output": output}).encode("utf-8"))
+
+    _set_readiness_opener(monkeypatch, _installer, open_rest)
+
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
+
+    assert result["success"] is False
+    assert result["status"] == "probe_bad_response"
+
+
+@pytest.mark.parametrize(
+    "body,content_type",
+    [
+        (b'{"request_id":"wrong","output":{"ready":true,"dcc":"nuke"}}', "application/json"),
+        (b"not json", "application/json"),
+        (b"[]", "application/json"),
+        (b'{"request_id":"x","output":[]}', "application/json"),
+        (b'{"request_id":"x","output":{"ready":true,"dcc":"nuke"}}', "text/plain"),
+    ],
+    ids=["request-id-mismatch", "malformed", "non-object", "non-object-output", "non-json-content-type"],
+)
+def test_readiness_probe_rejects_invalid_success_envelopes(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, content_type: str
+) -> None:
+    from dcc_mcp_nuke import _installer
+
+    _set_readiness_opener(monkeypatch, _installer, lambda request, *, timeout: _ReadinessResponse(body, content_type))
+
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
+
+    assert result["success"] is False
+    assert result["status"] == "probe_bad_response"
+
+
+@pytest.mark.parametrize("status_code", [200, 503], ids=["success", "http-error"])
+def test_readiness_probe_rejects_oversized_response_without_body(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    from dcc_mcp_nuke import _installer
+
+    body = b"x" * (1_048_576 + 1)
+    if status_code == 200:
+
+        def opener(request, *, timeout):
+            return _ReadinessResponse(body)
+    else:
+
+        def opener(request, *, timeout):
+            raise urllib.error.HTTPError(
+                request.full_url, status_code, "error", {"Content-Type": "application/json"}, _ReadinessResponse(body)
+            )
+
+    _set_readiness_opener(monkeypatch, _installer, opener)
+
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
+
+    assert result["success"] is False
+    assert result["status"] == "probe_bad_response"
+    assert "response" not in result
+
+
+def test_readiness_probe_preserves_bounded_http_error_status_and_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dcc_mcp_nuke import _installer
+
+    request_ids = []
+
+    def open_error(request, *, timeout):
+        request_id = request.headers["X-request-id"]
+        request_ids.append(request_id)
+        body = json.dumps({"kind": "not-ready", "message": "not ready", "request_id": request_id}).encode("utf-8")
+        raise urllib.error.HTTPError(
+            request.full_url, 503, "Service Unavailable", {"Content-Type": "application/json"}, _ReadinessResponse(body)
+        )
+
+    _set_readiness_opener(monkeypatch, _installer, open_error)
+
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
+
+    assert result == {
+        "success": False,
+        "status": "probe_http_error",
+        "message": "Nuke readiness probe returned an HTTP error.",
+        "http_status": 503,
+        "response": {"kind": "not-ready", "message": "not ready", "request_id": request_ids[0]},
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"kind": "not-ready", "request_id": "wrong"},
+        {"kind": "not-ready"},
+    ],
+    ids=["mismatched", "missing"],
+)
+def test_readiness_probe_discards_uncorrelated_http_error_body(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object]
+) -> None:
+    from dcc_mcp_nuke import _installer
+
+    def open_error(request, *, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            503,
+            "Service Unavailable",
+            {"Content-Type": "application/json"},
+            _ReadinessResponse(json.dumps(body).encode("utf-8")),
+        )
+
+    _set_readiness_opener(monkeypatch, _installer, open_error)
+
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
+
+    assert result["status"] == "probe_http_error"
+    assert result["http_status"] == 503
+    assert "response" not in result
+
+
+def test_readiness_probe_preserves_http_status_when_error_body_read_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dcc_mcp_nuke import _installer
 
-    monkeypatch.setattr(
+    class ResetResponse(_ReadinessResponse):
+        def read(self, limit: int) -> bytes:
+            raise ConnectionResetError("connection reset by peer")
+
+    def open_error(request, *, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            503,
+            "Service Unavailable",
+            {"Content-Type": "application/json"},
+            ResetResponse(b""),
+        )
+
+    _set_readiness_opener(monkeypatch, _installer, open_error)
+
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
+
+    assert result == {
+        "success": False,
+        "status": "probe_http_error",
+        "message": "Nuke readiness probe returned an HTTP error.",
+        "http_status": 503,
+    }
+
+
+def test_readiness_probe_bypasses_environment_proxies_for_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dcc_mcp_nuke import _installer
+
+    proxy_requests = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            proxy_requests.append(self.path)
+            body = b'{"kind":"proxy-used"}'
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format: str, *_args) -> None:
+            pass
+
+    proxy = HTTPServer(("127.0.0.1", 0), ProxyHandler)
+    proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    proxy_thread.start()
+
+    target_requests = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            target_requests.append(self.path)
+            body = _ready_response(self.headers["X-Request-ID"])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format: str, *_args) -> None:
+            pass
+
+    target = HTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+    target_thread.start()
+    proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+    monkeypatch.setenv("HTTP_PROXY", proxy_url)
+    monkeypatch.setenv("http_proxy", proxy_url)
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("no_proxy", "")
+    try:
+        result = _installer._safe_probe(f"http://127.0.0.1:{target.server_port}/mcp", 1.0)
+    finally:
+        target.shutdown()
+        target.server_close()
+        target_thread.join()
+        proxy.shutdown()
+        proxy.server_close()
+        proxy_thread.join()
+
+    assert result["success"] is True
+    assert target_requests == ["/v1/dcc/nuke/call"]
+    assert proxy_requests == []
+
+
+def test_readiness_probe_does_not_follow_a_redirect_to_another_origin() -> None:
+    from dcc_mcp_nuke import _installer
+
+    target_requests = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            target_requests.append((self.command, dict(self.headers)))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(_ready_response(self.headers.get("X-Request-ID", "")))
+
+        def log_message(self, _format: str, *_args) -> None:
+            pass
+
+    target = HTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+    target_thread.start()
+
+    class SourceHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/redirected")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _format: str, *_args) -> None:
+            pass
+
+    source = HTTPServer(("127.0.0.1", 0), SourceHandler)
+    source_thread = threading.Thread(target=source.serve_forever, daemon=True)
+    source_thread.start()
+    try:
+        result = _installer._safe_probe(f"http://127.0.0.1:{source.server_port}/mcp", 1.0)
+    finally:
+        source.shutdown()
+        source.server_close()
+        source_thread.join()
+        target.shutdown()
+        target.server_close()
+        target_thread.join()
+
+    assert result["success"] is False
+    assert result["status"] == "probe_http_error"
+    assert result["http_status"] == 302
+    assert target_requests == []
+
+
+def test_readiness_probe_rejects_invalid_utf8_success_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dcc_mcp_nuke import _installer
+
+    _set_readiness_opener(
+        monkeypatch,
         _installer,
-        "probe_sidecar_tool",
-        lambda *_args, **_kwargs: {
-            "success": False,
-            "status": "probe_http_error",
-            "http_status": 406,
-        },
+        lambda request, *, timeout: _ReadinessResponse(
+            b'{"request_id":"'
+            + request.headers["X-request-id"].encode("ascii")
+            + b'","output":{"ready":true,"dcc":"nuke","note":"\xff"}}'
+        ),
     )
 
-    class Response:
-        status = 200
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
 
-        def __enter__(self):
-            return self
+    assert result["success"] is False
+    assert result["status"] == "probe_bad_response"
 
-        def __exit__(self, *_args):
-            return False
 
-        def read(self, *_args) -> bytes:
-            return b'data: {"jsonrpc":"2.0","id":"nuke-install-readiness","result":{"content":[]}}\n\n'
+def test_readiness_probe_accepts_an_exactly_one_mebibyte_valid_success_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dcc_mcp_nuke import _installer
 
-    def open_streamable(request, *, timeout):
-        assert timeout == 0.5
-        assert request.headers["Accept"] == "application/json, text/event-stream"
-        payload = json.loads(request.data)
-        assert payload["params"] == {"name": "nuke_diagnostics__ping", "arguments": {}}
-        return Response()
+    def open_rest(request, *, timeout):
+        request_id = request.headers["X-request-id"]
+        base = json.dumps(
+            {
+                "request_id": request_id,
+                "output": {
+                    "ready": True,
+                    "dcc": "nuke",
+                    "host_version": "16.0v9",
+                    "gui": True,
+                    "padding": "",
+                },
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        body = json.dumps(
+            {
+                "request_id": request_id,
+                "output": {
+                    "ready": True,
+                    "dcc": "nuke",
+                    "host_version": "16.0v9",
+                    "gui": True,
+                    "padding": "x" * (1_048_576 - len(base)),
+                },
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        assert len(body) == 1_048_576
+        return _ReadinessResponse(body)
 
-    monkeypatch.setattr(_installer.urllib.request, "urlopen", open_streamable)
+    _set_readiness_opener(monkeypatch, _installer, open_rest)
 
-    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.5)
+    result = _installer._safe_probe("http://127.0.0.1:17777/mcp", 0.1)
 
     assert result["success"] is True
     assert result["status"] == "probe_ok"

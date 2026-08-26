@@ -23,7 +23,6 @@ from typing import Any, Mapping, Optional, Sequence
 import dcc_mcp_core
 from dcc_mcp_core import (
     inspect_install_root,
-    probe_sidecar_tool,
     query_runtime_state,
     safe_remove_tree,
     safe_replace_tree,
@@ -49,8 +48,14 @@ _PLUGIN_DIR = "dcc-mcp-nuke"
 _MANAGED_START = "# DCC-MCP NUKE MANAGED START"
 _MANAGED_END = "# DCC-MCP NUKE MANAGED END"
 _READINESS_TOOL = "nuke_diagnostics__ping"
+_READINESS_RESPONSE_MAX_BYTES = 1_048_576
 _HOST_VERSION = re.compile(r"Nuke\s*(?P<major>\d+)\.(?P<minor>\d+)(?:v(?P<release>\d+))?", re.IGNORECASE)
 _OFFICIAL_PYTHON_BY_NUKE_MAJOR = {14: (3, 9), 15: (3, 10), 16: (3, 11), 17: (3, 13)}
+
+
+class _NoReadinessRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, response, status_code, message, headers, redirect_url):
+        raise urllib.error.HTTPError(request.full_url, status_code, message, headers, response)
 
 
 @dataclass(frozen=True)
@@ -543,40 +548,49 @@ def _safe_probe(mcp_url: str, timeout: float) -> dict[str, Any]:
             "status": "probe_unsafe_url",
             "message": "Nuke readiness probes require a loopback HTTP registry URL.",
         }
-    result = probe_sidecar_tool(mcp_url, _READINESS_TOOL, timeout_secs=timeout)
-    if result.get("status") != "probe_http_error" or result.get("http_status") != 406:
-        return result
-    return _probe_streamable_http(mcp_url, timeout)
-
-
-def _probe_streamable_http(mcp_url: str, timeout: float) -> dict[str, Any]:
-    """Retry Core 0.20.8's typed probe with the Streamable HTTP Accept header."""
-    request_id = "nuke-install-readiness"
-    payload = {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "tools/call",
-        "params": {"name": _READINESS_TOOL, "arguments": {}},
-    }
+    request_id = "nuke-install-readiness-" + uuid.uuid4().hex
+    host = parsed.hostname or ""
+    target_netloc = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        return {
+            "success": False,
+            "status": "probe_unsafe_url",
+            "message": "Nuke readiness probes require a loopback HTTP registry URL.",
+        }
+    if port is not None:
+        target_netloc = f"{target_netloc}:{port}"
+    target_url = urllib.parse.urlunparse((parsed.scheme, target_netloc, "/v1/dcc/nuke/call", "", "", ""))
     request = urllib.request.Request(
-        mcp_url,
-        data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        target_url,
+        data=json.dumps({"backend_tool": _READINESS_TOOL, "arguments": {}}, separators=(",", ":")).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
+            "Accept": "application/json",
+            "X-Request-ID": request_id,
         },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=max(0.1, timeout)) as response:
-            response_body = response.read(1_048_577)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoReadinessRedirect)
+        with opener.open(request, timeout=max(0.1, timeout)) as response:
+            response_body = _read_readiness_response(response)
             status_code = int(getattr(response, "status", 200))
     except urllib.error.HTTPError as error:
+        try:
+            response_body = _read_readiness_response(error)
+        except OSError:
+            response_body = b""
+        if response_body is None:
+            return _readiness_bad_response("Nuke readiness probe exceeded the bounded response size.")
+        error_response = _readiness_error_body(error, response_body, request_id)
         return {
             "success": False,
             "status": "probe_http_error",
             "message": "Nuke readiness probe returned an HTTP error.",
             "http_status": error.code,
+            **({"response": error_response} if error_response is not None else {}),
         }
     except (OSError, ValueError) as error:
         return {
@@ -585,49 +599,58 @@ def _probe_streamable_http(mcp_url: str, timeout: float) -> dict[str, Any]:
             "message": "Nuke readiness probe could not reach the loopback sidecar.",
             "error": str(error),
         }
-    if len(response_body) > 1_048_576:
-        return {
-            "success": False,
-            "status": "probe_bad_response",
-            "message": "Nuke readiness probe exceeded the bounded response size.",
-        }
-    text = response_body.decode("utf-8", errors="replace")
-    if text.lstrip().startswith("data:"):
-        data_lines = [line[5:].lstrip() for line in text.splitlines() if line.startswith("data:")]
-        text = "\n".join(data_lines)
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        parsed = None
-    if not isinstance(parsed, dict):
-        return {
-            "success": False,
-            "status": "probe_bad_response",
-            "message": "Nuke readiness probe returned a non-JSON-RPC response.",
-            "http_status": status_code,
-        }
-    if parsed.get("error"):
-        return {
-            "success": False,
-            "status": "probe_failed",
-            "message": str(parsed["error"]),
-            "http_status": status_code,
-        }
-    result = parsed.get("result")
-    if not isinstance(result, dict) or result.get("isError") is True or result.get("success") is False:
-        return {
-            "success": False,
-            "status": "probe_failed",
-            "message": "Nuke typed readiness probe failed.",
-            "http_status": status_code,
-        }
+    if response_body is None:
+        return _readiness_bad_response("Nuke readiness probe exceeded the bounded response size.")
+    parsed_response = _readiness_json_object(response, response_body)
+    if not isinstance(parsed_response, dict):
+        return _readiness_bad_response("Nuke readiness probe returned an invalid JSON response.", status_code)
+    output = parsed_response.get("output")
+    if (
+        parsed_response.get("request_id") != request_id
+        or not isinstance(output, dict)
+        or output.get("ready") is not True
+        or output.get("dcc") != DCC_TYPE
+        or not isinstance(output.get("host_version"), str)
+        or not isinstance(output.get("gui"), bool)
+    ):
+        return _readiness_bad_response("Nuke readiness probe returned an invalid readiness response.", status_code)
     return {
         "success": True,
         "status": "probe_ok",
         "message": "Nuke typed readiness probe succeeded.",
         "http_status": status_code,
-        "result": result,
+        "result": parsed_response,
     }
+
+
+def _read_readiness_response(response: Any) -> Optional[bytes]:
+    body = response.read(_READINESS_RESPONSE_MAX_BYTES + 1)
+    return body if len(body) <= _READINESS_RESPONSE_MAX_BYTES else None
+
+
+def _readiness_json_object(response: Any, body: bytes) -> Optional[dict[str, Any]]:
+    content_type = str(getattr(response, "headers", {}).get("Content-Type", ""))
+    if content_type.split(";", 1)[0].strip().lower() != "application/json":
+        return None
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _readiness_error_body(response: Any, body: bytes, request_id: str) -> Optional[dict[str, Any]]:
+    parsed = _readiness_json_object(response, body)
+    if parsed is not None and parsed.get("request_id") == request_id:
+        return parsed
+    return None
+
+
+def _readiness_bad_response(message: str, status_code: Optional[int] = None) -> dict[str, Any]:
+    result: dict[str, Any] = {"success": False, "status": "probe_bad_response", "message": message}
+    if status_code is not None:
+        result["http_status"] = status_code
+    return result
 
 
 def _verify(ctx: InstallContext, environ: Mapping[str, str]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
