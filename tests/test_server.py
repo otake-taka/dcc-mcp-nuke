@@ -81,6 +81,29 @@ def test_start_server_load_failure_stops_and_clears_the_singleton(monkeypatch: p
     assert server_module._server is None
 
 
+def test_nuke_server_registers_the_exact_adapter_version_with_core(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dcc_mcp_nuke.server as server_module
+    from dcc_mcp_nuke.dispatcher import NukeDispatcher
+
+    captured = {}
+    options = object()
+
+    monkeypatch.setattr(NukeDispatcher, "start", lambda _self: None)
+    monkeypatch.setattr(NukeDispatcher, "stop", lambda _self: None)
+    monkeypatch.setattr(
+        server_module.DccServerOptions,
+        "from_env",
+        lambda *args, **kwargs: captured.update(args=args, kwargs=kwargs) or options,
+    )
+    monkeypatch.setattr(server_module.DccServerBase, "__init__", lambda _self, *, options: None)
+
+    server_module.NukeMcpServer(port=0)
+
+    assert captured["args"][0] == "nuke"
+    assert captured["kwargs"]["server_version"] == server_module.__version__
+    assert captured["kwargs"]["adapter_version"] == server_module.__version__
+
+
 def test_start_server_makes_diagnostics_ping_callable_through_core_before_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
