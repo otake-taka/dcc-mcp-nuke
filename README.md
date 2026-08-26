@@ -50,6 +50,9 @@ attach a stable session id with `--meta-json`, query `dcc-mcp-cli stats --range 
 Nuke adapter for the DCC Model Context Protocol. It embeds a Streamable HTTP
 MCP server in Nuke and uses Nuke's main-thread execution API for scene tools.
 
+See [install.md](install.md) for the agent-first install, verify, upgrade, and
+receipt-driven uninstall workflow on Windows, macOS, and Linux.
+
 ## Automated Houdini AOV compositing
 
 ![Automated Nuke AOV rebuild from a Houdini solar-system render](docs/images/nuke-houdini-aov-compositing.gif)
@@ -60,19 +63,16 @@ Emission passes, then merges them into the approved composite. The 35-layer,
 [`dcc-mcp-houdini`](https://github.com/dcc-mcp/dcc-mcp-houdini); Nuke reads the
 Houdini AOVs rather than bundled sample footage.
 
-```bash
-python -m pip install dcc-mcp-nuke
-```
-
-Add the installed package's `dcc_mcp_nuke/nuke_plugin` folder to `NUKE_PATH`.
-Nuke loads its `init.py` and asks the operating system for an available instance
-port. Use `dcc-mcp-cli list` or the stable gateway at
+Nuke loads the lifecycle-managed plug-in path and asks the operating system for
+an available instance port. Use `dcc-mcp-cli list` or the stable gateway at
 `http://127.0.0.1:9765/mcp` to discover and connect to the running instance.
 Set `DCC_MCP_NUKE_PORT` only when a fixed direct port is required.
 
 The bundled `nuke-script` skill can open an existing absolute `.nk` path,
-inspect scripts and nodes, sample bounded per-channel AOV statistics, and
-explicitly save the current script. Releases are published through
+inspect bounded node topology and knob values, sample per-channel AOV
+statistics, and explicitly save the current script. The `nuke-node-graph`
+skill adds non-clearing node CRUD, exact input connections, and readback-
+verified static knob edits while rejecting executable knobs. Releases are published through
 `release.yaml` and the GitHub `pypi` environment.
 
 The `nuke-node-assets` skill packages reusable, versioned Gizmos with an
