@@ -14,6 +14,7 @@ def test_start_server_delegates_port_resolution_to_core(
     import dcc_mcp_nuke.server as server_module
 
     captured = {}
+    events = []
 
     class FakeServer:
         is_running = False
@@ -22,9 +23,14 @@ def test_start_server_delegates_port_resolution_to_core(
             captured["port"] = port
 
         def register_builtin_actions(self) -> None:
-            pass
+            events.append("discover")
+
+        def load_skill(self, name: str) -> bool:
+            events.append(f"load:{name}")
+            return True
 
         def start(self) -> None:
+            events.append("start")
             self.is_running = True
 
         def stop(self) -> None:
@@ -38,3 +44,62 @@ def test_start_server_delegates_port_resolution_to_core(
 
     assert result.is_running
     assert captured["port"] == expected_port
+    assert events == ["discover", "load:nuke-diagnostics", "start"]
+
+
+def test_start_server_load_failure_stops_and_clears_the_singleton(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dcc_mcp_nuke.server as server_module
+
+    events = []
+
+    class FakeServer:
+        is_running = False
+
+        def __init__(self, port: Optional[int]) -> None:
+            pass
+
+        def register_builtin_actions(self) -> None:
+            events.append("discover")
+
+        def load_skill(self, name: str) -> bool:
+            events.append(f"load:{name}")
+            return False
+
+        def start(self) -> None:
+            events.append("start")
+
+        def stop(self) -> None:
+            events.append("stop")
+
+    monkeypatch.setattr(server_module, "_server", None)
+    monkeypatch.setattr(server_module, "NukeMcpServer", FakeServer)
+
+    with pytest.raises(RuntimeError, match="nuke-diagnostics"):
+        server_module.start_server()
+
+    assert events == ["discover", "load:nuke-diagnostics", "stop"]
+    assert server_module._server is None
+
+
+def test_start_server_makes_diagnostics_ping_callable_through_core_before_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dcc_mcp_nuke.server as server_module
+    from dcc_mcp_nuke.dispatcher import NukeDispatcher
+
+    monkeypatch.setattr(NukeDispatcher, "start", lambda _self: None)
+    monkeypatch.setattr(NukeDispatcher, "stop", lambda _self: None)
+    monkeypatch.setattr(server_module, "_server", None)
+
+    def start_without_http(self) -> None:
+        ping = next(action for action in self.list_actions("nuke") if action["name"] == "nuke_diagnostics__ping")
+        assert ping["skill_name"] == "nuke-diagnostics"
+        assert ping["enabled"] is True
+        assert ping["execution"] == "sync"
+
+    monkeypatch.setattr(server_module.NukeMcpServer, "start", start_without_http)
+
+    try:
+        server_module.start_server(port=0)
+    finally:
+        server_module.stop_server()

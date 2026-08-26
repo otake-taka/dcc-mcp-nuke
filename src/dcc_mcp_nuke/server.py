@@ -61,6 +61,8 @@ def start_server(port: Optional[int] = None) -> NukeMcpServer:
         _server = NukeMcpServer(port)
         try:
             _server.register_builtin_actions()
+            if not _server.load_skill("nuke-diagnostics"):
+                raise RuntimeError("Nuke skill 'nuke-diagnostics' could not be loaded.")
             _server.start()
         except Exception:
             _server.stop()
